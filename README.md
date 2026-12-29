@@ -108,7 +108,7 @@ profile: placeholder names and addresses only.</sub>
 | | |
 | :-- | :-- |
 | 🚇 **[trapdoor](https://github.com/shuricksumy/trapdoor)** | Web UI for your own OpenVPN, WireGuard and AmneziaWG servers: the VPN and the WireGuard tunnel home. Successor to [openvpn-ui](https://github.com/shuricksumy/openvpn-ui). |
-| 🔐 **[authelia-webui](https://github.com/shuricksumy/authelia-webui)** | A configurator for Authelia, the login this stack used before Authentik (lighter, but with passwords). Its docs cover Traefik Manager, CrowdSec, blocklists and hardening in depth. |
+| 🔐 **[authelia-webui](https://github.com/shuricksumy/authelia-webui)** | A configurator for Authelia, the login of this stack's [lighter variant](docs/authelia.md). Its docs cover Traefik Manager, CrowdSec, blocklists and hardening in depth. |
 | 🏁 **[foyer](https://github.com/shuricksumy/foyer)** | The start page: a sidebar of your services, opening in a pane next to it. |
 | 🏡 **[home-assistant-apps](https://github.com/shuricksumy/home-assistant-apps)** | Puts services that run on other machines back into the Home Assistant sidebar. |
 | 🎶 **[home-audio-stack](https://github.com/shuricksumy/home-audio-stack)** | An example of what lives behind the gateway: multiroom Hi-Fi with Music Assistant. |

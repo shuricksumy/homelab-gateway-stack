@@ -1,0 +1,128 @@
+# Login without a reusable password:
+#   1. username or email
+#   2. one-time code sent to the address on the user's profile
+#   3. members of "admins" also need an authenticator code, passkey or recovery code
+# Nothing typed here can be used twice, so it is safe on a public computer.
+version: 1
+metadata:
+  name: Custom - Login with email code
+entries:
+  - model: authentik_core.group
+    identifiers: {name: admins}
+
+  # Built-in authenticator app setup, needed by step 3
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {name: Default - TOTP MFA setup flow}
+      required: false
+
+  - model: authentik_flows.flow
+    id: flow
+    identifiers: {slug: login-email-code}
+    attrs:
+      name: Login with email code
+      title: Sign in
+      designation: authentication
+      authentication: none
+
+  - model: authentik_stages_identification.identificationstage
+    id: identification
+    identifiers: {name: login-email-code-identification}
+    attrs:
+      user_fields: [username, email]
+      case_insensitive_matching: true
+      show_matched_user: false
+      # Must stay off: with it on, unknown names crash the first-login email setup.
+      # Trade-off: someone can find out whether a username exists.
+      pretend_user_exists: false
+      enable_remember_me: false       # public computers: do not store the username
+
+  - model: authentik_stages_deny.denystage
+    id: deny-no-email
+    identifiers: {name: login-email-code-no-address}
+    attrs:
+      deny_message: This account cannot sign in this way. Contact your administrator.
+
+  - model: authentik_stages_authenticator_email.authenticatoremailstage
+    id: email-setup
+    identifiers: {name: login-email-code-setup}
+    attrs:
+      friendly_name: Email code
+      use_global_settings: true
+      token_expiry: minutes=10
+      subject: Your sign-in code
+
+  - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+    id: email-code
+    identifiers: {name: login-email-code-verify}
+    attrs:
+      device_classes: [email]
+      # First login: confirms the profile address with a code, then remembers it
+      not_configured_action: configure
+      configuration_stages: [!KeyOf email-setup]
+      last_auth_threshold: seconds=0
+
+  - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+    id: second-factor
+    identifiers: {name: login-email-code-admin-second-factor}
+    attrs:
+      device_classes: [totp, webauthn, static]
+      # An admin without a second factor is refused, never enrolled during login: otherwise a
+      # stolen mailbox would be enough. The way in for a new admin is a one-time link:
+      #   docker compose exec authentik-worker ak create_recovery_key 10 <name>
+      not_configured_action: deny
+      configuration_stages: []
+      last_auth_threshold: seconds=0
+      webauthn_user_verification: required
+
+  - model: authentik_stages_user_login.userloginstage
+    id: login
+    identifiers: {name: login-email-code-login}
+    attrs:
+      session_duration: hours=4
+      remember_me_offset: days=30     # only when "stay signed in" is chosen
+
+  - model: authentik_flows.flowstagebinding
+    identifiers: {target: !KeyOf flow, stage: !KeyOf identification, order: 10}
+  - model: authentik_flows.flowstagebinding
+    id: bind-deny
+    identifiers: {target: !KeyOf flow, stage: !KeyOf deny-no-email, order: 20}
+    attrs: {evaluate_on_plan: false, re_evaluate_policies: true}
+  - model: authentik_flows.flowstagebinding
+    identifiers: {target: !KeyOf flow, stage: !KeyOf email-code, order: 30}
+  - model: authentik_flows.flowstagebinding
+    id: bind-second-factor
+    identifiers: {target: !KeyOf flow, stage: !KeyOf second-factor, order: 40}
+    attrs: {evaluate_on_plan: false, re_evaluate_policies: true}
+  - model: authentik_flows.flowstagebinding
+    identifiers: {target: !KeyOf flow, stage: !KeyOf login, order: 100}
+
+  - model: authentik_policies_expression.expressionpolicy
+    id: policy-no-email
+    identifiers: {name: login-email-code-account-has-no-address}
+    attrs:
+      expression: |
+        user = request.context["flow_plan"].context["pending_user"]
+        return not user._state.adding and not user.email
+  - model: authentik_policies_expression.expressionpolicy
+    id: policy-admin
+    identifiers: {name: login-email-code-account-is-admin}
+    attrs:
+      expression: |
+        user = request.context["flow_plan"].context["pending_user"]
+        return user._state.adding or user.is_superuser or ak_is_group_member(user, name="admins")
+  # failure_result true: if a check breaks, the stricter path applies
+  - model: authentik_policies.policybinding
+    identifiers: {target: !KeyOf bind-deny, policy: !KeyOf policy-no-email, order: 0}
+    attrs: {failure_result: true}
+  - model: authentik_policies.policybinding
+    identifiers: {target: !KeyOf bind-second-factor, policy: !KeyOf policy-admin, order: 0}
+    attrs: {failure_result: true}
+
+  # Standard login page. The built-in password login stays at
+  # /if/flow/default-authentication-flow/ as the emergency way in (akadmin, VPN only).
+  - model: authentik_brands.brand
+    identifiers: {domain: authentik-default}
+    attrs:
+      branding_title: Sign in
+      flow_authentication: !KeyOf flow

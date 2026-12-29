@@ -1,5 +1,5 @@
-# Generated deployment: Traefik, Authelia (+ Redis), the Authelia configurator and its Docker
-# socket proxy. Values come from .env (setup.sh writes it from gateway.toml).
+# Generated deployment: Traefik and Authentik (server, worker, PostgreSQL, nightly database dump).
+# Values come from .env (setup.sh writes it from gateway.toml).
 name: gateway
 
 x-logging: &logging
@@ -16,10 +16,47 @@ networks:
           # Containers without a fixed address get one from the upper half only, so the fixed
           # addresses (lower half: Traefik, the tunnel endpoints, AdGuard) are always free.
           ip_range: ${EDGE_DYNAMIC_RANGE}
-  proxy:
-    internal: true # the configurator and the socket proxy only
-  sessions:
-    internal: true # Authelia and Redis only
+  authentik-db:
+    internal: true # Authentik and its database only, no way out
+
+x-authentik: &authentik
+  <<: *logging
+  image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION}
+  restart: unless-stopped
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  shm_size: 512mb
+  mem_limit: 1g
+  depends_on:
+    authentik-postgres: {condition: service_healthy}
+  volumes:
+    - ./data/authentik/data:/data
+    - ./authentik/blueprints:/blueprints/custom:ro # flows, gates, apps, people as files
+    - ./authentik/secrets:/secrets:ro # the mail password and one client secret per app
+  environment: &authentik-env
+    AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+    AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+    AUTHENTIK_POSTGRESQL__NAME: authentik
+    AUTHENTIK_POSTGRESQL__USER: authentik
+    AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD}
+    AUTHENTIK_WEB__BASE_URL: https://${HOST_LOGIN}
+    # Forwarded client addresses are believed only from Traefik (and itself).
+    AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: 127.0.0.0/8,::1/128,${IP_TRAEFIK}/32
+    AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    AUTHENTIK_EMAIL__HOST: ${SMTP_HOST}
+    AUTHENTIK_EMAIL__PORT: ${SMTP_PORT}
+    AUTHENTIK_EMAIL__USERNAME: ${SMTP_USERNAME}
+    AUTHENTIK_EMAIL__PASSWORD: file:///secrets/smtp_password
+    AUTHENTIK_EMAIL__USE_TLS: ${SMTP_USE_TLS}
+    AUTHENTIK_EMAIL__USE_SSL: ${SMTP_USE_SSL}
+    AUTHENTIK_EMAIL__FROM: ${SMTP_FROM}
+    # Read by the blueprints
+    SITE_AUTH_HOST: ${HOST_LOGIN}
+    SITE_COOKIE_DOMAIN: ${DOMAIN}
+    SITE_VPN_CIDRS: ${VPN_CIDRS}
+    # First start only: the password of akadmin, the emergency account
+    AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_ADMIN_PASSWORD}
 
 services:
   traefik:
@@ -52,89 +89,57 @@ services:
       edge:
         ipv4_address: ${IP_TRAEFIK}
 
-  authelia:
+  # Authentik: who are you, and may you open this? No Docker socket (the embedded outpost does
+  # not need one) and no published ports: only Traefik reaches it.
+  authentik-server:
+    <<: *authentik
+    command: server
+    networks: [edge, authentik-db]
+
+  authentik-worker: # applies the blueprints, sends the sign-in codes
+    <<: *authentik
+    command: worker
+    networks: [default, authentik-db]
+
+  authentik-postgres:
     <<: *logging
-    image: authelia/authelia:${AUTHELIA_VERSION}
-    container_name: authelia # the socket proxy rules and AUTHELIA_CONTAINER use this name
+    image: postgres:${AUTHENTIK_POSTGRES_VERSION}
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD}
+    volumes:
+      - ./data/authentik/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d authentik -U authentik"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [authentik-db]
+
+  authentik-backup: # a database dump every night, the last 7 are kept
+    <<: *logging
+    image: postgres:${AUTHENTIK_POSTGRES_VERSION}
     restart: unless-stopped
     user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    entrypoint: ["/bin/sh", "/backup-loop.sh"]
     environment:
-      X_AUTHELIA_CONFIG: /config/configuration.yml,/config/managed/access_control.yml,/config/managed/oidc_clients.yml,/config/managed/oidc_jwks.yml
-      X_AUTHELIA_CONFIG_FILTERS: template
-      AUTHELIA_SESSION_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      PGHOST: authentik-postgres
+      PGUSER: authentik
+      PGDATABASE: authentik
+      PGPASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD}
       TZ: ${TZ}
     volumes:
-      - ./authelia:/config
-    networks: [edge, sessions]
-    depends_on: [redis]
-
-  redis: # sessions survive restarts (every configurator change restarts Authelia)
-    <<: *logging
-    image: redis:${REDIS_VERSION}
-    restart: unless-stopped
-    user: "1000:1000"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--save", "60", "1", "--dir", "/data"]
-    volumes:
-      - ./data/redis:/data
-    networks: [sessions]
-
-  socket-proxy: # inspect + restart of the Authelia container, nothing else
-    <<: *logging
-    image: wollomatic/socket-proxy:${SOCKET_PROXY_VERSION}
-    restart: unless-stopped
-    user: "65534:${DOCKER_GID}"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 64M
-    command:
-      - -loglevel=info
-      - -listenip=0.0.0.0
-      - -allowfrom=configurator
-      - -allowGET=/v1\..{1,2}/containers/authelia/json
-      - -allowPOST=/v1\..{1,2}/containers/authelia/restart
-      - -allowhealthcheck
-      - -shutdowngracetime=5
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    healthcheck:
-      test: ["CMD", "./healthcheck"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    networks: [proxy]
-
-  configurator: # authelia-webui: access rules, users, OIDC clients in a browser
-    <<: *logging
-    image: ghcr.io/shuricksumy/authelia-configurator:authelia-${AUTHELIA_VERSION}
-    restart: unless-stopped
-    user: "1000:1000"
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    environment:
-      AUTH_DOMAIN: ${HOST_LOGIN}
-      CONFIGURATOR_DOMAIN: ${HOST_ACCESS}
-      ADMIN_GROUP: ${ADMIN_GROUP}
-      ALLOWED_CLIENT_CIDRS: ${VPN_CIDRS} # VPN clients reach Traefik without NAT: their own address
-      CONFIG_FILTERS: template
-      TRUSTED_PROXY_CIDRS: ${IP_TRAEFIK}/32
-      AUTHELIA_CONTAINER: authelia
-      AUTHELIA_HEALTH_URL: http://authelia:9091/api/health
-      AUTHELIA_LOG_FILE: /config/logs/authelia.log
-      DOCKER_PROXY_URL: http://socket-proxy:2375
-      USERS_FILE: /config/managed/users.yml
-      APP_SECRET_KEY: ${CONFIGURATOR_SECRET_KEY}
-      FRAME_ANCESTORS: ${FRAME_ANCESTORS}
-    volumes:
-      - ./authelia/configuration.yml:/config/configuration.yml:ro
-      - ./authelia/logs:/config/logs:ro
-      - ./authelia/managed:/config/managed
-    networks: [edge, proxy]
+      - ./data/authentik/backups:/backups
+      - ./scripts/authentik-backup.sh:/backup-loop.sh:ro
     depends_on:
-      socket-proxy: {condition: service_healthy}
-      authelia: {condition: service_started}
+      authentik-postgres: {condition: service_healthy}
+    networks: [authentik-db]

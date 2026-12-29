@@ -6,7 +6,7 @@
 [gateway]
 domain    = "example.com"        # your services become <name>.example.com
 public_ip = "203.0.113.10"       # the cloud server's public IPv4 address
-email     = "you@example.com"    # Let's Encrypt account; sender of Authelia's emails
+email     = "you@example.com"    # Let's Encrypt account; sender of the sign-in codes
 timezone  = "UTC"
 # http_port  = 80                # change only for a test on a machine where 80/443 are taken
 # https_port = 443
@@ -20,7 +20,7 @@ dns_provider = "cloudflare"      # Traefik's provider name (doc.traefik.io → A
 dns_env      = { CF_DNS_API_TOKEN = "" }   # the variable(s) that provider needs
 staging      = false             # true: Let's Encrypt's test CA while you experiment
 
-[parts]                          # what runs; Traefik and Authelia always do
+[parts]                          # what runs; Traefik and Authentik always do
 trapdoor        = true           # VPN for your devices + the WireGuard tunnel home
 headscale       = true           # the second tunnel (Tailscale), with failover
 crowdsec        = true           # automatic bans
@@ -30,9 +30,8 @@ foyer           = true           # start page
 zerotier        = false          # optional third path (+300 MB RAM)
 
 [hosts]                          # names under the domain; these are the defaults
-login     = "auth"               # public: the login portal
+login     = "auth"               # public: the login (Authentik)
 headscale = "headscale"          # public: Tailscale clients talk to it
-access    = "access"             # VPN-only: Authelia configurator (rules, users)
 trapdoor  = "trapdoor"           # VPN-only: trapdoor
 traefik   = "traefik"            # VPN-only: Traefik Manager
 adguard   = "adguard"            # VPN-only: AdGuard Home
@@ -51,13 +50,22 @@ home_lan       = "192.168.1.0/24" # devices behind the home server ("" for none)
 wireguard = "10.66.0.10"         # setup.sh bootstrap creates this trapdoor client
 tailscale = "100.64.0.10"        # check with: docker compose exec headscale headscale nodes list
 
-# ── People ── the first user in "admins" also becomes the admin of trapdoor and AdGuard.
+# ── Mail ── people sign in with a code sent to their mailbox, so this has to work.
+[smtp]
+address  = "submissions://smtp.example.com:465"   # or submission://smtp.example.com:587
+username = "gateway@example.com"
+password = ""                    # best: an app password made for this server only
+sender   = "Gateway <gateway@example.com>"
+
+# ── People ── created once; afterwards manage them in Authentik. No passwords: an emailed code or a
+# passkey signs them in, members of "admins" also need a second factor. The first admin here also
+# becomes the admin of trapdoor and AdGuard, which have accounts of their own.
 [[users]]
 name         = "you"
 display_name = "You"
 email        = "you@example.com"
 groups       = ["admins"]
-password     = ""                # empty: generated, shown once by bootstrap, kept in deploy/secrets.env
+password     = ""                # for trapdoor and AdGuard only; empty: generated, shown by bootstrap
 
 [[users]]
 name   = "family"
@@ -70,16 +78,22 @@ name   = "homeassistant"
 title  = "Home Assistant"
 port   = 8123
 health = "/manifest.json"        # a path that answers 200 without a login
-login  = false                   # the HA apps cannot pass a login page; HA's own login + CrowdSec
+groups = ["admins", "family"]
 icon   = "home-assistant"
+# The phone app cannot pass a login page. It only needs these paths, where Home Assistant checks its
+# own tokens; the rest stays behind the login. "/x/" = everything below, "=/x" = exactly this.
+open_paths = ["/api/", "=/auth/token", "/auth/authorize", "=/auth/providers", "/auth/login_flow",
+              "=/manifest.json", "=/service_worker.js", "/static/", "/frontend", "/local/", "/hacsfiles/"]
+open_rule  = "Path(`/`) && Query(`external_auth`, `1`)"   # how the app opens the (empty) start page
 
 [[services]]
 name   = "photos"
 title  = "Photos"
 port   = 2283
 health = "/api/server/ping"
-groups = ["admins", "family"]    # who may open it (Authelia, with 2FA)
+groups = ["admins", "family"]    # who may open it
 icon   = "immich"
+open_paths = ["/api/", "=/.well-known/immich"]   # Immich's phone app
 
 [[services]]
 name    = "router"
@@ -90,13 +104,29 @@ public  = false                  # VPN-only
 icon    = "router-wireless"
 
 # Other keys of a service: host (default: name), scheme ("http"), tailscale / wireguard
-# (default: [home]), prefer ("tailscale" or "wireguard").
+# (default: [home]), prefer ("tailscale" or "wireguard"), login (false: no gate at all).
 
-# [smtp]                         # optional: Authelia's emails (2FA registration, resets)
-# address  = "submissions://smtp.example.com:465"
-# username = "gateway@example.com"
-# password = ""
-# sender   = "Gateway <gateway@example.com>"
+# ── Apps with their own sign-in ── OpenID Connect: the app asks Authentik who you are, so people
+# land in their own account. Works with or without a gate in front. Per app: docs/guide.md.
+[[apps]]
+name   = "immich"                # client id; the secret appears in deploy/authentik/secrets/oidc/immich
+title  = "Immich"
+groups = ["admins", "family"]
+redirect_uris = ["https://photos.example.com/auth/login", "https://photos.example.com/user-settings",
+                 "https://photos.example.com/api/oauth/mobile-redirect"]
+
+# The admin tools can use it too, instead of a second login (docs/guide.md, One login for the admin tools):
+# [[apps]]
+# name   = "traefik-manager"     # then switch it on in Traefik Manager's settings
+# title  = "Traefik Manager"
+# groups = ["admins"]
+# redirect_uris = ["https://traefik.example.com:8443/auth/oidc/callback"]
+#
+# [[apps]]
+# name   = "ztnet"               # nothing else to do
+# title  = "ZTNET"
+# groups = ["admins"]
+# redirect_uris = ["https://ztnet.example.com:8443/api/auth/callback/oauth"]
 
 # [versions]                     # optional: override a pinned image version
 # trapdoor = "0.4"

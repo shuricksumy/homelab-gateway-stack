@@ -35,10 +35,10 @@
     <rect width="270" height="220" rx="14" class="c" stroke="#2f7d6d"/>
     <text x="20" y="32" class="n">2 · GENERATE</text>
     <text x="20" y="62" class="t h">./setup.sh</text>
-    <text x="20" y="92" class="m s">secrets, argon2 / bcrypt hashes</text>
-    <text x="20" y="112" class="m s">OIDC signing key</text>
+    <text x="20" y="92" class="m s">secrets, one per app</text>
+    <text x="20" y="112" class="m s">Authentik: flows, people, gates</text>
     <text x="20" y="132" class="m s">Traefik routes, failover, locks</text>
-    <text x="20" y="152" class="m s">Authelia rules, AdGuard DNS</text>
+    <text x="20" y="152" class="m s">AdGuard DNS</text>
     <text x="20" y="172" class="m s">Headscale, foyer, compose, .env</text>
     <text x="20" y="200" class="code">→ deploy/   (safe to run again)</text>
   </g>
@@ -49,7 +49,7 @@
     <text x="20" y="32" class="n">3 · START</text>
     <text x="20" y="62" class="t h">docker compose up -d</text>
     <text x="20" y="92" class="m s">Traefik + certificates</text>
-    <text x="20" y="112" class="m s">Authelia, configurator</text>
+    <text x="20" y="112" class="m s">Authentik + PostgreSQL</text>
     <text x="20" y="132" class="m s">trapdoor, Headscale, Tailscale</text>
     <text x="20" y="152" class="m s">CrowdSec, AdGuard, foyer</text>
     <text x="20" y="172" class="m s">Traefik Manager</text>

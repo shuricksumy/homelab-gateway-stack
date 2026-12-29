@@ -1,5 +1,5 @@
-# Keeps the stack deployable: the generator runs on the example profile, Authelia validates what
-# it wrote, every compose combination parses, the scripts pass shellcheck, the docs' links work.
+# Keeps the stack deployable: the generator runs on the example profile, Authentik applies the
+# blueprints it wrote, every compose combination parses, the scripts pass shellcheck, the docs' links work.
 name: Check
 
 on:
@@ -21,9 +21,18 @@ jobs:
           sed -e 's/^challenge    = "dns"/challenge    = "none"/' -e 's/^zerotier        = false/zerotier        = true/' \
             gateway.example.toml > gateway.toml
           sudo ./setup.sh
-      - name: Validate (docker compose config, Authelia validate-config)
+      - name: Validate (docker compose config)
         working-directory: stack
         run: sudo ./setup.sh check
+      - name: Authentik starts and accepts every blueprint
+        working-directory: deploy
+        run: |
+          sudo env COMPOSE_FILE=compose.core.yml docker compose up -d authentik-server authentik-worker
+          cd ../stack && sudo ./setup.sh check
+      - name: Authentik's log, when that failed
+        if: failure()
+        working-directory: deploy
+        run: sudo env COMPOSE_FILE=compose.core.yml docker compose logs --tail 200 authentik-worker
       - name: Every part on its own
         working-directory: deploy
         run: |

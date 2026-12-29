@@ -24,11 +24,10 @@ the tunnels home, security, and keeping it running.
 | Part | Role | Reached at | Profile switch |
 | :-- | :-- | :-- | :-- |
 | **Traefik** | the front door: HTTPS, certificates, routing, the routes into the tunnels | ports 80, 443 | always |
-| **Authelia** + Redis | login portal, 2FA, access rules for every app | `auth.example.com` (public) | always |
-| **Authelia configurator** ([authelia-webui](https://github.com/shuricksumy/authelia-webui)) | rules, users, OIDC clients in a browser | `access.example.com:8443` (VPN) | always |
+| **Authentik** + PostgreSQL | the login: codes by email, passkeys, second factor, who may open what | `auth.example.com` (public) | always |
 | **trapdoor** ([repo](https://github.com/shuricksumy/trapdoor)) | WireGuard for your devices and the home server | `trapdoor.example.com:8443` (VPN), UDP 51820 | `trapdoor` |
 | **Headscale** + **Headplane** + **Tailscale** | the second tunnel, your own tailnet | `headscale.example.com` (public), `/admin` (VPN) | `headscale` |
-| **CrowdSec** | bans from Traefik's and Authelia's logs | (no UI) | `crowdsec` |
+| **CrowdSec** | bans from Traefik's and Authentik's logs | (no UI) | `crowdsec` |
 | **Traefik Manager** | routes in a browser | `traefik.example.com:8443` (VPN) | `traefik_manager` |
 | **AdGuard Home** | DNS for VPN clients: split DNS, ad blocking | `adguard.example.com:8443` (VPN) | `adguard` |
 | **foyer** ([repo](https://github.com/shuricksumy/foyer)) | start page | `start.example.com:8443` (VPN) | `foyer` |
@@ -39,7 +38,7 @@ homelab-gateway-stack/
   stack/                          what you run
     gateway.example.toml          the profile: copy to gateway.toml
     setup.sh, setup.py            generate · check · bootstrap
-    templates/                    compose files and scripts the generator uses
+    templates/                    compose files, scripts, Authentik's login flows (blueprints)
   deploy/                         generated (gitignored): what docker compose runs
   docs/                           this guide, diagrams, screenshots
 ```
@@ -92,8 +91,8 @@ because VPN clients ask it directly:
   (`wg0.up.sh` in trapdoor, `tunnel-nat.sh` in the Tailscale and ZeroTier containers). The home
   server sees `10.66.0.1` or `100.64.0.1` and answers through the tunnel.
 - **Your devices → admin pages:** no NAT. A phone at `10.66.0.2` reaches Traefik at
-  `172.28.0.2` with its own address, so the VPN allow-list, Authelia's `vpn` network and the
-  configurator all see who it really is. trapdoor masquerades VPN clients only toward the
+  `172.28.0.2` with its own address, so the VPN allow-list and
+  Authentik both see who it really is. trapdoor masquerades VPN clients only toward the
   internet (`gw_priority` makes the default network the way out).
 
 ### Entry points
@@ -101,7 +100,7 @@ because VPN clients ask it directly:
 | Entry point | Port | Reachable from | Serves |
 | :-- | :-- | :-- | :-- |
 | `web` | 80, published | internet | redirect to HTTPS |
-| `websecure` | 443, published | internet (and VPN) | the login portal, Headscale, your public services |
+| `websecure` | 443, published | internet (and VPN) | the login, Headscale, your public services |
 | `internal` | 8443, **not published** | VPN clients only (through the tunnels) | every admin page |
 | `tmapi` | 8081, not published | Traefik Manager's address only | Traefik's API |
 
@@ -113,7 +112,7 @@ sequenceDiagram
     participant V as Visitor
     participant T as Traefik
     participant C as CrowdSec
-    participant A as Authelia
+    participant A as Authentik
     participant TS as Tailscale node
     participant WG as trapdoor
     participant H as Home server
@@ -121,7 +120,7 @@ sequenceDiagram
     T->>C: banned? (cached list, refreshed every 60 s)
     C-->>T: no
     T->>A: forward-auth: who is this, may they open photos?
-    A-->>T: 302 to the login page (first visit), then 200 with Remote-User
+    A-->>T: 302 to the login page (first visit), then 200 with the username
     alt Tailscale health check passes
         T->>TS: http://100.64.0.10:2283
         TS->>H: through the tailnet (masqueraded)
@@ -134,8 +133,8 @@ sequenceDiagram
 
 ## 3. Before you start
 
-**The server.** A cloud VM with a public IPv4 address and 2 GB RAM (1 GB without ZeroTier and
-Traefik Manager), Debian or Ubuntu, Docker Engine with Compose **2.33 or newer**
+**The server.** A cloud VM with a public IPv4 address and 4 GB RAM (Authentik with its database
+takes about 700 MB), Debian or Ubuntu, Docker Engine with Compose **2.33 or newer**
 (`docker compose version`).
 
 **The cloud firewall:** allow in TCP 22 (SSH, ideally from your address only), TCP 80, TCP 443,
@@ -145,10 +144,13 @@ UDP 51820. Later UDP 9993 for ZeroTier. Nothing for the admin pages.
 
 | Name | Record | Why |
 | :-- | :-- | :-- |
-| `auth.example.com` | `A 203.0.113.10` | the login portal |
+| `auth.example.com` | `A 203.0.113.10` | the login |
 | `headscale.example.com` | `A 203.0.113.10` | Tailscale clients talk to it |
 | one per public service (`homeassistant`, `photos`, …) | `A 203.0.113.10` | your services |
-| `access`, `trapdoor`, `traefik`, `adguard`, `start`, `ztnet` | **none** | VPN-only: AdGuard answers them for VPN clients |
+| `trapdoor`, `traefik`, `adguard`, `start`, `ztnet` | **none** | VPN-only: AdGuard answers them for VPN clients |
+
+**A mailbox that can send mail** (SMTP). People sign in with a code sent to them, so without it
+nobody but you gets in. Use an app password made for this server only.
 
 **A DNS API token** for certificates (recommended): the VPN-only names are not reachable from
 the internet, so Let's Encrypt checks them through DNS. Cloudflare: a token with *Zone · DNS ·
@@ -164,14 +166,14 @@ Without a token, `challenge = "http"` gets certificates for the public names onl
 | :-- | :-- | :-- |
 | `[gateway]` `domain` | – | every name is `<host>.<domain>` |
 | `public_ip` | – | the server's public IPv4 (WireGuard endpoint) |
-| `email` | – | Let's Encrypt account, Authelia's sender |
+| `email` | – | Let's Encrypt account, default sender of the codes |
 | `timezone` | `UTC` | |
 | `http_port`, `https_port` | `80`, `443` | only for a test on a machine where they are taken |
 | `[certificates]` `challenge` | `dns` | `dns`, `http`, or `none` (self-signed, for a local test) |
 | `dns_provider`, `dns_env` | `cloudflare`, `{}` | Traefik's provider name and its variables (the token) |
 | `staging` | `false` | Let's Encrypt's test CA while you experiment |
 | `[parts]` | all on, `zerotier` off | `trapdoor`, `headscale`, `crowdsec`, `traefik_manager`, `adguard`, `foyer`, `zerotier` |
-| `[hosts]` | see table in §1 | `login`, `headscale`, `access`, `trapdoor`, `traefik`, `adguard`, `start`, `ztnet`: a name under the domain, or a full name |
+| `[hosts]` | see table in §1 | `login`, `headscale`, `trapdoor`, `traefik`, `adguard`, `start`, `ztnet`: a name under the domain, or a full name |
 | `[network]` `edge` | `172.28.0.0/24` | the Docker network (at least a `/26`); change it if it is taken |
 | `wireguard`, `wireguard_port` | `10.66.0.0/24`, `51820` | trapdoor's WireGuard range and port |
 | `tailscale` | `100.64.0.0/10` | Headscale's range |
@@ -179,19 +181,24 @@ Without a token, `challenge = "http"` gets certificates for the public names onl
 | `home_lan` | `""` | the home LAN, reached through the home server's WireGuard client |
 | `[home]` `wireguard` | `.10` of the WireGuard range | the home server's trapdoor address (bootstrap creates it) |
 | `tailscale` | `100.64.0.10` | the home server's tailnet address (`headscale nodes list`) |
-| `[[users]]` `name`, `display_name`, `email`, `groups`, `password` | | one entry per person; empty password = generated. At least one in `admins` (it also becomes trapdoor's and AdGuard's admin) |
+| `[[users]]` `name`, `display_name`, `email`, `groups`, `password` | | one entry per person, created once. `email` gets the sign-in codes. At least one in `admins`; the first also becomes trapdoor's and AdGuard's admin, and `password` is only for those two (empty = generated) |
 | `[[services]]` `name`, `port` | – | one entry per home service: `https://<host>.<domain>` |
 | `host` | `name` | |
 | `title`, `icon` | | for the start page (an icon name of foyer's `icons/`) |
 | `health` | `/` | a path that answers 200 **without a login** |
-| `login` | `true` | Authelia in front; `false` for apps whose own clients cannot pass a login page |
+| `login` | `true` | the login gate in front; `false`: none at all, the app is on its own |
+| `open_paths` | `[]` | paths without the gate, for phone apps and webhooks: `/api/` = everything below, `=/manifest.json` = exactly this. Only where the app checks its own tokens |
+| `open_rule` | `""` | the same as a [Traefik rule](https://doc.traefik.io/traefik/routing/routers/#rule), for what a path cannot say |
 | `groups` | `["admins"]` | who may open it (with `login`) |
 | `public` | `true` | `false`: VPN-only, on the internal entry point |
 | `tailscale`, `wireguard` | `[home]` | the addresses through each tunnel; two = failover |
 | `prefer` | `tailscale` | which tunnel first |
 | `address` | | instead of the tunnels: a device on `home_lan` |
 | `scheme` | `http` | |
-| `[smtp]` `address`, `username`, `password`, `sender` | | Authelia's emails; without it they go to `authelia/notification.txt` |
+| `[[apps]]` `name`, `redirect_uris` | – | an app that signs in with OpenID Connect (§7); the name is its client ID |
+| `title`, `url`, `groups` | name, first redirect's site, `["admins"]` | the tile, and who may use it |
+| `user_id` | `hashed_user_id` | the ID the app gets for a person (§7, *Coming from another login*) |
+| `[smtp]` `address`, `username`, `password`, `sender` | | the sign-in codes: `submissions://host:465` or `submission://host:587` |
 | `[versions]` | pinned | override one image version, e.g. `trapdoor = "0.4"` |
 
 ## 5. Setup and bootstrap
@@ -199,14 +206,13 @@ Without a token, `challenge = "http"` gets certificates for the public names onl
 ```bash
 cd stack
 sudo ./setup.sh                 # generate ../deploy (sudo: sets the owners the containers need)
-sudo ./setup.sh check           # docker compose config + Authelia's own validate-config
+sudo ./setup.sh check           # docker compose config; with the stack running, also the login's files
 cd ../deploy && docker compose up -d
-sudo ../stack/setup.sh bootstrap
+sudo ../stack/setup.sh bootstrap   # waits for Authentik's first start (a few minutes)
 ```
 
 `setup.sh` uses the host's Python 3.11+, or runs itself in a small container when the host's
-Python is older. It needs Docker: password hashes and keys are made with the pinned Authelia and
-httpd images.
+Python is older. It needs Docker: AdGuard's password hash is made with the httpd image.
 
 **What `setup.sh` (generate) writes into `deploy/`:**
 
@@ -217,8 +223,8 @@ httpd images.
 | `traefik/traefik.yml`, `traefik/dynamic/{core,admin,headscale,security,traefik-manager}.yml` | every run | |
 | `traefik/dynamic/profile-services.yml` | every run | your `[[services]]` with failover |
 | `traefik/dynamic/services.yml` | **once** | yours and Traefik Manager's: never overwritten |
-| `authelia/configuration.yml` | every run | |
-| `authelia/managed/*` (rules, users, OIDC, signing key) | **once** | the configurator's from then on; `--reset-managed` rewrites them |
+| `authentik/blueprints/*.yaml` | every run | flows, gates, apps: Authentik applies a changed file by itself. People and groups in them are created **once** and are yours afterwards |
+| `authentik/secrets/oidc/<app>` | **once** | one client secret per `[[apps]]` entry |
 | `data/adguard/conf/AdGuardHome.yaml` | **once** | AdGuard's own afterwards |
 | `headscale/`, `headplane/`, `foyer/config.yaml`, `home/` | every run | |
 
@@ -227,15 +233,17 @@ survive.
 
 **What `bootstrap` does** (safe to run again; it skips what exists):
 
-1. trapdoor: creates the admin (the first `admins` user, same password), the WireGuard server
+1. Authentik: waits until every blueprint is applied and makes a one-time sign-in link for the first
+   admin.
+2. trapdoor: creates the admin (the first `admins` user, same password), the WireGuard server
    `wg0` (DNS = AdGuard; clients' allowed IPs = the VPN, the edge network, the home LAN), turns
    on its scripts (NAT into the tunnel, clients' DNS redirected to AdGuard), creates the client
    `home` (config: `deploy/home/wg-gateway.conf`) and one for your first device
    (`deploy/clients/<you>-device.conf`).
-2. Headscale: creates the user `gateway`, logs this server's Tailscale node in, writes a 24-hour
+3. Headscale: creates the user `gateway`, logs this server's Tailscale node in, writes a 24-hour
    key for the home server to `deploy/home/.env`, and a Headplane API key to
    `deploy/secrets/headplane-api-key.txt`.
-3. Prints every address and every login.
+4. Prints every address and every login.
 
 <p align="center"><img src="images/setup-flow.svg" width="100%" alt="Profile, setup, compose, bootstrap"></p>
 
@@ -245,9 +253,11 @@ survive.
    `deploy/clients/<you>-device.conf`. Import that file in the WireGuard app (phone: *Add tunnel →
    Import from file*; or `qrencode -t ansiutf8 < you-device.conf` on the server and scan it).
    Every admin page opens by name from then on; more devices: trapdoor → Clients → *Add client*.
-2. **Your 2FA.** On the phone (VPN on), open `https://access.example.com:8443`. Sign in; Authelia
-   asks you to register a one-time code app. Without `[smtp]`, the registration link is in
-   `deploy/authelia/notification.txt`.
+2. **Your sign-in.** Open the one-time link bootstrap printed (it works once, for 30 minutes; a new
+   one: `docker compose exec authentik-worker ak create_recovery_key 30 <you>`). In **Settings → MFA
+   Devices** add a passkey or an authenticator app, **and** recovery codes. Do it now: admins without
+   a second factor are refused at the next sign-in. Everybody else just signs in with their username
+   and the code from their mailbox.
 3. **The home server.** Copy `deploy/home/` there and follow its `README.md`: WireGuard with
    `wg-gateway.conf`, Tailscale with `compose.tailscale.yml`, and the trusted proxies for your
    apps. Then check `[home] tailscale` against `docker compose exec headscale headscale nodes list`.
@@ -268,7 +278,7 @@ docker compose exec traefik wget -qO- -T 5 http://100.64.0.10:8123/manifest.json
 ```
 
 - Off the VPN: the admin names do not resolve, and `https://203.0.113.10:8443` times out.
-- On the VPN: every admin page asks for the Authelia login (2FA), then its own.
+- On the VPN: every admin page asks for the login (admins: two factors), then its own.
 - Stop Tailscale at home: within 15 s the services still answer, over WireGuard.
 
 ## 7. The parts, one by one
@@ -279,17 +289,165 @@ Static config `deploy/traefik/traefik.yml` (read at start: `docker compose up -d
 --force-recreate traefik` after a change); routes in `deploy/traefik/dynamic/` (reloaded by
 themselves). **Do not edit generated files by hand** except `services.yml`: change the profile.
 
-### 🔐 Authelia and the configurator
+### 🔐 Authentik
 
-The login portal at `auth.example.com`. Everything that changes often (rules, users, OIDC clients
-for apps that support it) is edited in the configurator at `access.example.com:8443`: every change
-is validated by Authelia itself, committed, and rolled back automatically if Authelia does not come
-back healthy. Groups from the profile (`admins`, `family`, …) are what the rules use.
-Deep dive: [authelia-webui](https://github.com/shuricksumy/authelia-webui) and its
-[docs](https://github.com/shuricksumy/authelia-webui/tree/main/docs) (sessions, emergency login,
-OIDC presets, hardening).
+The login at `auth.example.com`. **Nobody has a password**, so there is nothing to steal on a public
+computer, to guess, or to reuse:
 
-<img src="screenshots/authelia-configurator-overview.png" width="70%" alt="Authelia configurator overview">
+| Who | Signs in with |
+| :-- | :-- |
+| everyone | username, then a code sent to their mailbox |
+| members of `admins` | the same **plus** an authenticator app, a passkey or a recovery code |
+| anyone with a passkey | the passkey button: one touch, no code (on a public computer: scan the QR code with the phone, never save a passkey there) |
+| `akadmin` | the only password (`secrets.env`), only from the VPN: the emergency door |
+
+**Everything is a file.** `stack/templates/blueprints/` holds the login flows, commented line by
+line; `setup.sh` adds the gates, apps and people from the profile. Some choices worth knowing:
+
+- *An admin without a second factor is refused, not enrolled on the spot.* Otherwise a stolen mailbox
+  would be enough to become admin. New admins start with a one-time link.
+- *Adding a passkey asks for a fresh email code.* A passkey is a complete login; without this, a
+  session left open on a public computer could be turned into permanent access.
+- *Someone can find out whether a username exists.* Hiding it breaks the first sign-in by email.
+- *Sessions last 4 hours*, 30 days with "stay signed in".
+
+**Gates and apps** are two different things, and a service can have both:
+
+| | `[[services]]` with `login` | `[[apps]]` |
+| :-- | :-- | :-- |
+| What | Traefik asks Authentik before anything reaches the site | the app asks Authentik who you are (OpenID Connect) |
+| Good for | apps without a login, and as a wall in front of any app | landing in your own account in the app |
+| Who may | `groups` of the service | `groups` of the app |
+| Phone apps | need `open_paths` | use the app's own sign-in |
+
+A **public** name you route yourself (Traefik Manager) with the `authentik` middleware is for admins
+only, until it gets its own `[[services]]` entry. A VPN-only name (`:8443`) always needs an entry
+(`public = false`): without one, Authentik answers *404*.
+
+**People:** *Admin interface → Directory*. The groups are the ones in the profile. The profile only
+creates people once; a changed email or group there does nothing later, change it in Authentik.
+
+**Locked out?** On the server: `docker compose exec authentik-worker ak create_recovery_key 30 <name>`
+prints a path that signs that person in once: open it as `https://auth.example.com/recovery/...`.
+
+#### Apps with their own sign-in
+
+Every app gets the same values: issuer `https://auth.example.com/application/o/<name>/`, client ID
+`<name>`, the secret from `deploy/authentik/secrets/oidc/<name>`. What each one wants on top:
+
+| App | `redirect_uris` | In the app |
+| :-- | :-- | :-- |
+| **Immich** | `/auth/login`, `/user-settings`, `/api/oauth/mobile-redirect` | *Administration → OAuth*: scope `openid email profile`, *profile signing algorithm* **none**, mobile redirect override = the third address |
+| **Nextcloud** (app `oidc_login`) | `/apps/oidc_login/oidc` | `oidc_login_provider_url` = the issuer **without** the last slash; `oidc_login_code_challenge_method` `S256`; map `id` to `preferred_username`. It caches the login server for a day: after a change, `occ config:app:delete oidc_login` for `well-known`, `last_updated_well_known`, `jwks`, `last_updated_jwks` |
+| **Home Assistant** ([auth_oidc](https://github.com/christiaangoossens/hass-oidc-auth)) | `/auth/oidc/callback` | discovery address = the issuer + `.well-known/openid-configuration`; roles: admin = `admins`, user = your family group |
+| **Traccar** | `/api/session/openid/callback` | `openid.authUrl`, `openid.tokenUrl`, `openid.userInfoUrl` = `https://auth.example.com/application/o/` + `authorize/`, `token/`, `userinfo/`; it finds accounts by email |
+
+Test with one person before you switch off the app's password login, and keep one local admin in
+every app.
+
+**The app's server must reach `auth.example.com` itself**, not only your browser. An app on the
+gateway should go straight to Traefik: `extra_hosts: ["auth.example.com:172.28.0.2"]`, as the
+generated Traefik Manager and ZTNET have it. Out and back in through a CDN fails in a confusing way: the CDN
+shows the app a bot check, and the app only says "provider unavailable". If Traefik serves a
+certificate that public CAs did not sign (Cloudflare's *origin* certificate, for example), the app also
+needs that CA: `NODE_EXTRA_CA_CERTS` for Node.js; `REQUESTS_CA_BUNDLE` for Python, where the file
+must hold the public CAs too.
+
+**Email addresses are reported as verified.** Authentik's own default says *unverified*, and careful
+apps then refuse to link an existing account. Here it is true: people sign in with a code sent to that
+address, and only admins can change it. If you let people change their own address in Authentik, take
+the mapping *Custom - Verified email* out again (`apps_blueprint` in `setup.py`).
+
+#### One login for the admin tools
+
+The admin pages are behind Authentik, but most tools then show a login of their own. How to get rid of
+the second one:
+
+| Tool | How | Result |
+| :-- | :-- | :-- |
+| **AdGuard Home** | nothing to do: it has no OpenID Connect, so Traefik signs in to it with a user of its own (`authentik`) after Authentik let you through | opens directly |
+| **Traefik Manager** | an `[[apps]]` entry, then its *Settings → Authentication* | opens directly |
+| **ZTNET** | an `[[apps]]` entry named `ztnet`, that is all | one click, *Sign in with OAuth* |
+| **Headplane** | by hand, needs 0.8 or later (below) | one click |
+| **trapdoor** | supports it (`TD_OIDC_*`), not wired up here: [its guide](https://github.com/shuricksumy/trapdoor/blob/main/docs/guide.md) | one click |
+
+```toml
+[[apps]]
+name   = "traefik-manager"
+title  = "Traefik Manager"
+groups = ["admins"]
+redirect_uris = ["https://traefik.example.com:8443/auth/oidc/callback"]
+
+[[apps]]
+name   = "ztnet"
+title  = "ZTNET"
+groups = ["admins"]
+redirect_uris = ["https://ztnet.example.com:8443/api/auth/callback/oauth"]
+```
+
+Then `setup.sh`, `docker compose up -d`, and:
+
+- **Traefik Manager:** provider URL = the issuer, client ID `traefik-manager`, the secret from
+  `deploy/authentik/secrets/oidc/traefik-manager`, allowed groups `admins`, automatic login on. Its own
+  password keeps working.
+- **ZTNET:** on a new installation, sign in with Authentik *first*: the first account becomes its
+  administrator. An account you already have is linked by email, but only if ZTNET itself has that address
+  marked as verified.
+- **AdGuard Home:** a deployment made before this existed keeps its login page, because AdGuard owns its
+  configuration. To switch, stop AdGuard, add a second entry under `users:` in
+  `deploy/data/adguard/conf/AdGuardHome.yaml` with the name `authentik` and a bcrypt hash of
+  `ADGUARD_GATE_PASSWORD` from `secrets.env`, start it, and run `setup.sh`. AdGuard's own *Log out* does
+  nothing now: sign out of Authentik.
+- **Headplane:** the version pinned here signs in with an API key. From 0.8 on, it needs `server.base_url`,
+  a Headscale API key of its own (`headscale.api_key_path`) and an `oidc:` section; the redirect is
+  `<base_url>/admin/oidc/callback`. The first person to sign in becomes its owner. `setup.sh` writes
+  `headplane/config.yaml` on every run, so put the lines into `gen_headscale` in `setup.py`. When the API
+  key expires, the sign-in stops: note the date. Upgrade Headscale one minor version at a time.
+
+#### Open paths and who may enter
+
+Authelia users know one list of rules with `bypass` and `subject`. Here it is two keys of a service:
+
+| Authelia | Here |
+| :-- | :-- |
+| `policy: bypass` with `resources` | `open_paths`, `open_rule`: Traefik routes without the gate |
+| `subject: group:family` | `groups`: checked by Authentik |
+| `policy: two_factor` | always on for `admins` |
+| `default_policy: deny` | a site without its own entry is for `admins` only |
+
+A rule only works if the route asks the login at all: a service with `login = false`, or a route of your own
+without the `authentik` middleware, is open whatever the groups say. Test from outside, without a session:
+a closed path redirects to the login, an open one answers by itself (an API: 401).
+
+#### Before you put a site behind the login
+
+**Look for programs that use its public address**: scripts, automations, monitoring, home-screen widgets.
+They cannot sign in. They get *403*, many in a row, and CrowdSec bans the address they come from, which
+is **your own home**, so every site is suddenly blocked. (It happened to us: an n8n workflow cleaned up
+n8n itself through the public name.) Point them at the local address (`http://localhost:5678`), or open just
+the path they need. After a move, look at `cscli alerts list` for a day. Banned already? Fix the program
+*first*, then remove the ban; many mobile providers change your address, so there may be more than one.
+
+#### Coming from another login (Authelia, Keycloak, …)
+
+Move one site at a time, both logins can run side by side. The trap is that people get **new, empty
+accounts**, because apps remember a person by the ID the old login sent:
+
+- **By username or email** (Nextcloud, Traccar): keep those the same, nothing else to do.
+- **By ID** (Immich): copy each person's old ID into the attribute `upn` of their user in Authentik,
+  and give the app `user_id = "user_upn"`. Authelia keeps the IDs in the table
+  `user_opaque_identifier` of its database.
+- **By ID and login server** (Home Assistant's auth_oidc stores `sha256("<issuer>.<id>")`): the ID
+  alone is not enough. Stop Home Assistant, back up `.storage/auth`, add a second `auth_oidc`
+  credential with the new value to each user, start it again.
+
+Back up the app's settings first, check one account, then the rest.
+
+**This stack used Authelia before.** To update an existing deployment: add `[smtp]` and the emails to
+the profile, remove `access` from `[hosts]`, copy `deploy/`, run `setup.sh`, then
+`docker compose up -d --remove-orphans` and `setup.sh bootstrap`. Rules made in the configurator are
+not converted: put them in the profile as `groups` and `open_paths`. `deploy/authelia/` stays where it
+is until you delete it.
 
 ### 🚇 trapdoor
 
@@ -306,7 +464,8 @@ so this path does not load the gateway's VPN at all. Headplane manages nodes, us
 
 ### 🛡️ CrowdSec
 
-Reads Traefik's access log and Authelia's log, bans by scenario (scanners, brute force, CVE
+Reads Traefik's access log and Authentik's log (Docker sends it over the server's own loopback, so
+no Docker socket is needed), bans by scenario (scanners, brute force, CVE
 probes), and pulls the community blocklist. Traefik's bouncer plugin enforces bans on every public
 router; your VPN ranges and the home LAN are never banned. Useful commands:
 
@@ -325,19 +484,19 @@ authelia-webui's [hardening.md](https://github.com/shuricksumy/authelia-webui/bl
 
 Routes, services and middlewares in a browser, with a route map and a backup before every change.
 It edits `services.yml` only: the generated files (and the protection of the admin pages) are out
-of its reach. Pick the `authelia` middleware for anything that should need a login.
+of its reach. Pick the `authentik` middleware for anything that should need a login.
 
 ### 🧭 AdGuard Home
 
-DNS for VPN clients, with a login (the first admin's) and the rewrites of every gateway name to
+DNS for VPN clients. Behind Authentik it opens without a second login (Traefik signs in for you; the
+first admin's own login exists too), and has the rewrites of every gateway name to
 Traefik's internal address, all generated. trapdoor additionally redirects VPN clients' plain DNS
 to it and blocks DNS-over-TLS, so apps cannot go around it.
 
 ### 🏁 foyer
 
 The start page at `start.example.com:8443`: your services and every admin page, generated from
-the profile. trapdoor and the configurator open inside it (they allow being framed by this page
-only). Options: [foyer's README](https://github.com/shuricksumy/foyer).
+the profile. trapdoor opens inside it (it allows being framed by this page only). Options: [foyer's README](https://github.com/shuricksumy/foyer).
 
 ### 🕸️ ZeroTier (optional)
 
@@ -408,41 +567,48 @@ flowchart LR
     L3 -- no --> L6
     L3 -- yes --> L4[Entry point :8443<br/>VPN clients only]
     L4 --> L5[VPN allow-list<br/>source in a VPN range]
-    L5 --> L6[Authelia<br/>group + 2FA]
+    L5 --> L6[Authentik<br/>who + which group]
     L6 --> L7[The app's own login]
 ```
 
 | Host | From the internet | From the VPN |
 | :-- | :-- | :-- |
 | `auth.`, `headscale.` | yes | yes |
-| your public services | yes (Authelia unless `login = false`) | yes |
-| `access.`, `trapdoor.`, `traefik.`, `adguard.`, `start.`, `ztnet.`, Headplane | **no**: no DNS record, port not published | yes, behind the allow-list, Authelia (admins, 2FA), their own login |
+| your public services | yes (login gate, except `open_paths` and `login = false`) | yes |
+| `trapdoor.`, `traefik.`, `adguard.`, `start.`, `ztnet.`, Headplane | **no**: no DNS record, port not published | yes, behind the allow-list, Authentik (admins, two factors), their own login |
 
-- **No Docker socket** in Traefik, Traefik Manager or the configurator. The configurator restarts
-  Authelia through a socket proxy that allows exactly two calls.
+- **No Docker socket** in any container.
+- **The password page of `akadmin` is closed twice** to everyone outside the VPN: in Traefik and in
+  Authentik itself.
+- **`open_paths` are holes on purpose.** Open only paths where the app asks for its own token, and try
+  one without a token: it has to answer 401.
 - **Traefik Manager cannot weaken its own protection**: it edits `services.yml` only.
+- **The `adguard-login` middleware is a key.** It signs in to AdGuard for anybody who gets that far, so it
+  may only stand after `authentik` on a route.
 - **Every web UI trusts `X-Forwarded-For` from Traefik's address only.**
 - **Fails open where it is safe** (CrowdSec down: sites stay up), **closed where it matters**
-  (the configurator refuses to start without its allowed networks).
+  (Authentik down: every gated page is closed; `open_paths` keep working).
 - **Secrets stay out of git:** the profile, `deploy/` and keys are gitignored; `secrets.env` and
-  Authelia's files are mode 600.
+  the files in `authentik/secrets/` are mode 600.
 
 ## 10. Operations and troubleshooting
 
 **Updates.** Versions are pinned in `setup.py` (`VERSIONS`) and can be overridden in
 `[versions]`. Change one, `setup.sh`, `docker compose pull && docker compose up -d`, then the
-checks of §6. Authelia and the configurator share one version (the configurator refuses to apply
-while they differ). [renovate-config](https://github.com/shuricksumy/renovate-config) can keep the
+checks of §6. Authentik: read its release notes, dump the database first (below), and go
+through every major release in order; it cannot go back. [renovate-config](https://github.com/shuricksumy/renovate-config) can keep the
 pins up to date.
 
-**Backups.** The profile, `deploy/secrets.env`, `deploy/authelia/`, `deploy/data/` (Headscale,
+**Backups.** Authentik's database is dumped every night at 03:20 into
+`deploy/data/authentik/backups/` (7 days; one now: `docker compose exec authentik-backup sh
+/backup-loop.sh once`). Copy to another machine: the profile, `deploy/secrets.env`,
+`deploy/authentik/`, `deploy/data/` (Headscale,
 Tailscale, trapdoor, AdGuard, Traefik Manager). trapdoor also has scheduled, encrypted backups
-(Account page; the passphrase is `TD_BACKUP_PASSPHRASE` in `secrets.env`), and the configurator
-has History → Backup.
+(Account page; the passphrase is `TD_BACKUP_PASSPHRASE` in `secrets.env`).
 
 ```bash
 sudo tar -czf ~/gateway-$(date +%F).tgz -C "$(pwd)/.." stack/gateway.toml deploy \
-  --exclude=deploy/data/logs --exclude=deploy/data/crowdsec/data
+  --exclude=deploy/data/authentik/postgres --exclude=deploy/data/logs --exclude=deploy/data/crowdsec/data
 ```
 
 **Disk and memory.** Every container rotates its Docker log (15 MB × 3). Prune old images weekly
@@ -457,27 +623,52 @@ sudo tar -czf ~/gateway-$(date +%F).tgz -C "$(pwd)/.." stack/gateway.toml deploy
 | admin page: *403* on the VPN | NAT between the VPN and the edge network | `docker compose exec trapdoor-vpn ip route`: the default route must use the default network (`gw_priority`, Compose 2.33+) |
 | DNS works for Traefik's names but nothing answers | AdGuard has no route back | `docker compose exec adguard ip route` lists the tunnel ranges |
 | every site *403* for one visitor | banned | `cscli decisions list -i <ip>`, `cscli decisions delete -i <ip>` |
+| every site *403*, and it is your own home | a program at home got many *403*s from a gated site | `cscli alerts inspect <id> -d` shows its user agent; §7, *Before you put a site behind the login* |
+| an app: *provider unavailable*, *account not linked* | it cannot reach the login; the address is not verified on its side | §7, *Apps with their own sign-in* |
+| no sign-in code arrives | mail settings, spam folder | `docker compose logs authentik-worker \| grep -i mail`; test: `docker compose exec authentik-worker ak test_email <address>` |
+| *No (allowed) MFA authenticator configured* | an admin without a second factor | a one-time link (§7, *Locked out?*), then add one |
+| a page on `:8443` you routed yourself: *404* | it has no gate | a `[[services]]` entry with `public = false` (§7) |
+| every gated page: *502* or *404* for a minute | Authentik is starting | wait; `docker compose ps authentik-server` |
+| a changed blueprint does nothing | it has an error | `setup.sh check` names the file; `docker compose logs authentik-worker` |
 | certificates do not arrive | DNS token, rate limit | `docker compose logs traefik \| grep -i acme`; `staging = true` while testing |
 | Traefik ignores a static change | read at start only | `docker compose up -d --force-recreate traefik` |
-| all routes 404 | an invalid file in `traefik/dynamic/` stops the whole file provider | `docker compose logs traefik \| grep ERR` |
+| all routes 404, or changes do nothing | one invalid **or unreadable** file in `traefik/dynamic/` stops the whole file provider | `docker compose logs traefik \| grep ERR` |
 
 ## 11. What was tested
 
-`setup.sh` was run with the example profile on a local Docker (challenge `none`, ports moved) and
-the stack started with every part except ZeroTier. Checked:
+`setup.sh` was run with the example profile on a local Docker (challenge `none`, ports moved, a test
+mailbox) and the stack started with every part except ZeroTier (second run: below). Checked with Authentik:
 
-- every compose file combination passes `docker compose config`; Authelia's `validate-config` passes;
-- all containers start, health checks healthy; the routes appear in Traefik's and AdGuard's namespaces,
-  the NAT rule in the Tailscale node; the Tailscale node logs in to Headscale;
-- bootstrap creates the trapdoor admin, `wg0`, the scripts, the `home` client and its config, the
-  Headscale user and keys; a second run changes nothing;
-- the generated password signs in to Authelia (`200`), a wrong one does not (`401`);
-- public: the portal `200`, a service behind Authelia `302` to the login;
-- a WireGuard client connected through the published port: AdGuard answers it, the admin names
-  resolve to Traefik, the admin pages answer `302` to the login (the allow-list sees `10.66.0.2`),
-  while a non-VPN source gets `403`;
-- a simulated home server using the generated `home/wg-gateway.conf`: Home Assistant's path
-  answers `200` through Traefik, served by the WireGuard fallback while Tailscale was not running.
+- every compose file combination passes `docker compose config`; Authentik applies every blueprint;
+- all containers start; a second `bootstrap` changes nothing; a second `setup.sh` keeps the secrets
+  and does not undo a name or email changed in Authentik;
+- a family member signs in with the emailed code; a wrong code is refused; an admin with only an email
+  code is refused; the one-time link signs the admin in, and only once;
+- the family member reaches the photos, but no admin page and none of Authentik's admin functions;
+- the gates: closed pages ask for a login, also with `/api/../` tricks; `open_paths` pass;
+- the admin pages: `403` from outside the VPN; on the VPN the login, then the page;
+- the password page: `403` outside the VPN, opens on the VPN;
+- an OpenID Connect sign-in as the example app `immich` returns the right person and groups; a wrong
+  secret is refused;
+- CrowdSec reads Authentik's log; the database dump is written and readable.
 
-Not tested here: real certificates (needs your domain), ZeroTier end to end, and a real home
+The admin tools' sign-in, in a second run with every part, ZeroTier's web page included:
+
+- AdGuard Home opens without its own login for an admin, also with an old AdGuard cookie; it stays closed
+  outside the VPN, without a sign-in and to the family member; asked directly, it still wants a login;
+- `ztnet`, `traefik-manager` and `immich` get the right person, groups and a verified address; the
+  family member is refused for the two admin tools;
+- ZTNET offers the sign-in even if it starts before Authentik;
+- a deployment made before this existed keeps AdGuard's login page after `setup.sh`;
+- run as root, Traefik can read every generated file, other users cannot read AdGuard's password.
+
+On a real server, with newer versions than the pinned ones: Traefik Manager, ZTNET, AdGuard Home and
+Headplane, each signed in to by a person.
+
+From an earlier run, before Authentik, and not repeated: a real WireGuard client through the published
+port (AdGuard answers it, the admin names resolve to Traefik), and a simulated home server answering
+over the WireGuard fallback while Tailscale was not running.
+
+Not tested here: real certificates (needs your domain), adding a passkey with a real device, a CrowdSec
+ban of a real attacker, ZeroTier end to end, updating a deployment that used Authelia, and a real home
 network. Do the checks of §6 on yours.

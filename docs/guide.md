@@ -443,7 +443,7 @@ accounts**, because apps remember a person by the ID the old login sent:
 
 Back up the app's settings first, check one account, then the rest.
 
-**This stack used Authelia before.** To update an existing deployment: add `[smtp]` and the emails to
+**This stack used Authelia before**, and that version is [still available](authelia.md). To update an existing deployment: add `[smtp]` and the emails to
 the profile, remove `access` from `[hosts]`, copy `deploy/`, run `setup.sh`, then
 `docker compose up -d --remove-orphans` and `setup.sh bootstrap`. Rules made in the configurator are
 not converted: put them in the profile as `groups` and `open_paths`. `deploy/authelia/` stays where it

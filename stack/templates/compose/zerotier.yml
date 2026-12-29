@@ -4,7 +4,7 @@ networks:
   ztnet:
     ipam:
       config:
-        - subnet: 172.31.255.0/29
+        - subnet: 172.31.255.0/29 # .1 is the network's own gateway, so every container has a fixed address
 
 x-logging: &logging
   logging:
@@ -22,7 +22,9 @@ services:
       POSTGRES_DB: ztnet
     volumes:
       - ./data/zerotier/postgres:/var/lib/postgresql/data
-    networks: [ztnet]
+    networks:
+      ztnet:
+        ipv4_address: 172.31.255.4
 
   zerotier:
     <<: *logging
@@ -46,7 +48,7 @@ services:
       - ./scripts/tunnel-nat.sh:/scripts/tunnel-nat.sh:ro
     networks:
       ztnet:
-        ipv4_address: 172.31.255.1
+        ipv4_address: 172.31.255.2
       edge:
         ipv4_address: ${IP_ZEROTIER}
 
@@ -55,6 +57,7 @@ services:
     image: sinamics/ztnet:${ZTNET_VERSION}
     restart: unless-stopped
     environment:
+      HOSTNAME: 0.0.0.0 # listen on both networks; by default it picks one, sometimes not Traefik's
       POSTGRES_HOST: ztnet-postgres
       POSTGRES_PORT: "5432"
       POSTGRES_USER: ztnet
@@ -63,10 +66,20 @@ services:
       NEXTAUTH_URL: https://${HOST_ZTNET}:8443
       NEXTAUTH_URL_INTERNAL: http://ztnet:3000
       NEXTAUTH_SECRET: ${ZTNET_NEXTAUTH_SECRET}
+      # Sign in with Authentik: an [[apps]] entry named "ztnet" fills these; empty: off.
+      OAUTH_ID: ${ZTNET_OAUTH_ID}
+      OAUTH_SECRET: ${ZTNET_OAUTH_SECRET}
+      OAUTH_WELLKNOWN: https://${HOST_LOGIN}/application/o/ztnet/.well-known/openid-configuration
+      # The same addresses again: ZTNET looks them up only once, at its start. If Authentik is not
+      # up yet (after a reboot), the button would stay broken until ZTNET restarts.
+      OAUTH_AUTHORIZATION_URL: https://${HOST_LOGIN}/application/o/authorize/
+      OAUTH_ACCESS_TOKEN_URL: https://${HOST_LOGIN}/application/o/token/
+      OAUTH_USER_INFO: https://${HOST_LOGIN}/application/o/userinfo/
+    extra_hosts: ["${HOST_LOGIN}:${IP_TRAEFIK}"] # Authentik through Traefik, not out and back in
     volumes:
       - ./data/zerotier/zerotier-one:/var/lib/zerotier-one
     networks:
       ztnet:
-        ipv4_address: 172.31.255.2
+        ipv4_address: 172.31.255.3
       edge: {}
     depends_on: [ztnet-postgres, zerotier]

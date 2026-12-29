@@ -5,14 +5,15 @@
     ./setup.sh bootstrap          after `docker compose up -d`: first users, VPN server, tunnel keys
     ./setup.sh check              validate the generated deployment
 
-Standard library only (Python 3.11+ for tomllib). Password hashes and keys are made with the
-pinned Authelia / httpd images, so Docker must be available. setup.sh runs this file in a
+Standard library only (Python 3.11+ for tomllib). AdGuard's password hash is made with the httpd
+image, so Docker must be available. setup.sh runs this file in a
 container when the host's Python is older.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import ipaddress
@@ -34,9 +35,8 @@ TEMPLATES = HERE / "templates"
 # Pinned versions. A profile may override any of them in [versions].
 VERSIONS = {
     "traefik": "v3.7.15",
-    "authelia": "4.39.28",
-    "redis": "8-alpine",
-    "socket_proxy": "1.13.1",
+    "authentik": "2026.11.1",
+    "authentik_postgres": "16-alpine",
     "trapdoor": "0.4",
     "headscale": "0.26.1",
     "headplane": "0.6.1",
@@ -122,7 +122,7 @@ def load_profile(path: Path) -> dict:
 
     h = p.setdefault("hosts", {})
     for key, default in {
-        "login": "auth", "access": "access", "trapdoor": "trapdoor", "traefik": "traefik",
+        "login": "auth", "trapdoor": "trapdoor", "traefik": "traefik",
         "adguard": "adguard", "start": "start", "headscale": "headscale", "ztnet": "ztnet",
     }.items():
         h[key] = fqdn(h.get(key, default), g["domain"])
@@ -164,9 +164,11 @@ def load_profile(path: Path) -> dict:
         if not re.fullmatch(r"[a-z0-9._-]{2,32}", u.get("name", "")):
             raise ProfileError(f"user name {u.get('name')!r}: 2-32 of a-z 0-9 . _ -")
         u.setdefault("display_name", u["name"])
-        u.setdefault("email", f"{u['name']}@{g['domain']}")
+        if "@" not in u.get("email", ""):
+            raise ProfileError(f"user {u['name']}: email is required, the sign-in codes go there")
         u.setdefault("groups", [])
-        u.setdefault("password", "")
+        for grp in u["groups"]:
+            group_name(grp, f"user {u['name']}")
     if not any("admins" in u["groups"] for u in users):
         raise ProfileError("at least one user needs the group 'admins'")
 
@@ -175,6 +177,8 @@ def load_profile(path: Path) -> dict:
             raise ProfileError(f"service name {s.get('name')!r}: 2-40 of a-z 0-9 -")
         if not s.get("port"):
             raise ProfileError(f"service {s['name']}: port is required")
+        if s["name"] == "admin" or s["name"].startswith("admin-"):
+            raise ProfileError(f"service {s['name']}: names starting with 'admin' are used by the gateway's own pages")
         s["host"] = fqdn(s.get("host", s["name"]), g["domain"])
         s.setdefault("title", s["name"].replace("-", " ").title())
         s.setdefault("scheme", "http")
@@ -192,10 +196,50 @@ def load_profile(path: Path) -> dict:
         s.setdefault("login", True)
         s.setdefault("public", True)
         s.setdefault("groups", ["admins"])
+        for grp in s["groups"]:
+            group_name(grp, f"service {s['name']}")
+        s.setdefault("open_paths", [])
+        s.setdefault("open_rule", "")
+        for path in s["open_paths"]:
+            if not re.fullmatch(r"=?/[A-Za-z0-9._~/-]*", path) or path == "/":
+                raise ProfileError(f"service {s['name']}: open_paths {path!r}: a path like /api/ or =/manifest.json")
         s.setdefault("icon", "")
         if not (s["tailscale"] or s["wireguard"] or s["address"]):
             raise ProfileError(f"service {s['name']}: no tailscale, wireguard or address")
+
+    for a in p.setdefault("apps", []):
+        if not re.fullmatch(r"[a-z0-9-]{2,40}", a.get("name", "")):
+            raise ProfileError(f"app name {a.get('name')!r}: 2-40 of a-z 0-9 -")
+        if not a.get("redirect_uris"):
+            raise ProfileError(f"app {a['name']}: redirect_uris is required (the app's documentation has them)")
+        a.setdefault("title", a["name"].replace("-", " ").title())
+        a.setdefault("url", "/".join(a["redirect_uris"][0].split("/")[:3]) + "/")
+        a.setdefault("groups", ["admins"])
+        for grp in a["groups"]:
+            group_name(grp, f"app {a['name']}")
+        a.setdefault("user_id", "hashed_user_id")
+        if a["user_id"] not in ("hashed_user_id", "user_username", "user_email", "user_upn"):
+            raise ProfileError(f"app {a['name']}: user_id must be hashed_user_id, user_username, user_email or user_upn")
+    for kind in ("services", "apps"):
+        names = [x["name"] for x in p[kind]]
+        if len(names) != len(set(names)):
+            raise ProfileError(f"[[{kind}]] two entries have the same name")
+
+    m = p.setdefault("smtp", {})
+    for key in ("address", "username", "password"):
+        m.setdefault(key, "")
+    m.setdefault("sender", f"Gateway <{g['email']}>")
+    url = re.fullmatch(r"(submissions|submission|smtp)://([^/:]+)(?::(\d+))?/?", m["address"]) if m["address"] else None
+    if m["address"] and not url:
+        raise ProfileError("[smtp] address: submissions://host:465 (TLS) or submission://host:587 (STARTTLS)")
+    m["scheme"], m["host"], port = url.groups() if url else ("smtp", "localhost", "25")
+    m["port"] = port or {"submissions": "465", "submission": "587", "smtp": "25"}[m["scheme"]]
     return p
+
+
+def group_name(name: str, where: str) -> None:
+    if not re.fullmatch(r"[a-z0-9_-]{2,40}", name):
+        raise ProfileError(f"{where}: group {name!r}: 2-40 of a-z 0-9 _ -")
 
 
 def fqdn(name: str, domain: str) -> str:
@@ -215,16 +259,13 @@ def load_env(path: Path) -> dict:
 
 
 def secrets_for(p: dict, out: Path) -> dict:
-    """Generated once, kept in deploy/secrets.env; profile passwords win."""
+    """Generated once, kept in deploy/secrets.env; the profile's password wins."""
     path = out / "secrets.env"
     s = load_env(path)
     gen = {
-        "REDIS_PASSWORD": lambda: secrets.token_urlsafe(32),
-        "CONFIGURATOR_SECRET_KEY": lambda: secrets.token_urlsafe(48),
-        "AUTHELIA_JWT_SECRET": lambda: secrets.token_urlsafe(48),
-        "AUTHELIA_SESSION_SECRET": lambda: secrets.token_urlsafe(48),
-        "AUTHELIA_STORAGE_KEY": lambda: secrets.token_urlsafe(48),
-        "AUTHELIA_OIDC_HMAC": lambda: secrets.token_urlsafe(48),
+        "AUTHENTIK_SECRET_KEY": lambda: secrets.token_urlsafe(60),
+        "AUTHENTIK_POSTGRES_PASSWORD": lambda: secrets.token_urlsafe(32),
+        "AUTHENTIK_ADMIN_PASSWORD": lambda: secrets.token_urlsafe(24),
         "TD_AGENT_TOKEN": lambda: secrets.token_hex(32),
         "TD_WEB_API_TOKEN": lambda: secrets.token_hex(32),
         "TD_BACKUP_PASSPHRASE": lambda: secrets.token_urlsafe(24),
@@ -232,34 +273,22 @@ def secrets_for(p: dict, out: Path) -> dict:
         "HEADPLANE_COOKIE_SECRET": lambda: secrets.token_hex(16),  # exactly 32 characters
         "ZTNET_POSTGRES_PASSWORD": lambda: secrets.token_hex(24),
         "ZTNET_NEXTAUTH_SECRET": lambda: secrets.token_urlsafe(32),
+        "ADGUARD_GATE_PASSWORD": lambda: secrets.token_urlsafe(32),  # Traefik signs in to AdGuard with it
     }
     for key, make in gen.items():
         s.setdefault(key, make())
-    for u in p["users"]:
-        key = f"PASSWORD_{u['name'].upper().replace('-', '_').replace('.', '_')}"
-        if u["password"]:
-            s[key] = u["password"]
-        s.setdefault(key, secrets.token_urlsafe(12))
-        u["password"] = s[key]
+    # The first admin's own login for trapdoor and AdGuard Home. Authentik's people have no passwords.
+    admin = next(u for u in p["users"] if "admins" in u["groups"])
+    key = f"PASSWORD_{admin['name'].upper().replace('-', '_').replace('.', '_')}"
+    if admin.get("password"):
+        s[key] = admin["password"]
+    s.setdefault(key, secrets.token_urlsafe(12))
+    admin["password"] = s[key]
     s.setdefault("TS_AUTHKEY", "")
     body = "# Generated by setup.sh, kept between runs. Keep this file private (mode 600).\n"
     body += "".join(f"{k}={v}\n" for k, v in s.items())
     write(path, body, 0o600)
     return s
-
-
-def argon2_hash(p: dict, out: Path, user: dict) -> str:
-    """Authelia's own argon2id hash, cached (a hash costs a container start)."""
-    cache = out / "secrets" / "hashes.json"
-    data = json.loads(cache.read_text()) if cache.exists() else {}
-    fp = hashlib.sha256(f"{user['name']}:{user['password']}".encode()).hexdigest()
-    if data.get(f"authelia:{user['name']}", {}).get("fp") != fp:
-        txt = run(["docker", "run", "--rm", f"authelia/authelia:{p['versions']['authelia']}",
-                   "authelia", "crypto", "hash", "generate", "argon2", "--password", user["password"]])
-        digest = re.search(r"Digest: (\S+)", txt).group(1)
-        data[f"authelia:{user['name']}"] = {"fp": fp, "hash": digest}
-        write(cache, json.dumps(data, indent=1), 0o600)
-    return data[f"authelia:{user['name']}"]["hash"]
 
 
 def bcrypt_hash(out: Path, user: dict) -> str:
@@ -272,6 +301,13 @@ def bcrypt_hash(out: Path, user: dict) -> str:
         data[f"bcrypt:{user['name']}"] = {"fp": fp, "hash": line.strip().split(":", 1)[1]}
         write(cache, json.dumps(data, indent=1), 0o600)
     return data[f"bcrypt:{user['name']}"]["hash"]
+
+
+def oidc_secret(out: Path, name: str) -> str:
+    """The client secret of an app in [[apps]], made once."""
+    path = out / "authentik" / "secrets" / "oidc" / name
+    write(path, secrets.token_hex(32), 0o600, once=True)
+    return path.read_text().strip()
 
 
 # ── generators ───────────────────────────────────────────────────────────────────────────────
@@ -295,7 +331,7 @@ def vpn_cidrs(p: dict) -> list[str]:
 def admin_hosts(p: dict) -> list[tuple[str, str, str]]:
     """(key, host, title) of every VPN-only admin page that is enabled."""
     h, parts = p["hosts"], p["parts"]
-    out = [("access", h["access"], "Access rules (Authelia)")]
+    out = []
     if parts["trapdoor"]:
         out.append(("trapdoor", h["trapdoor"], "VPN (trapdoor)"))
     if parts["traefik_manager"]:
@@ -307,6 +343,13 @@ def admin_hosts(p: dict) -> list[tuple[str, str, str]]:
     if parts["zerotier"]:
         out.append(("ztnet", h["ztnet"], "ZeroTier (ZTNET)"))
     return out
+
+
+def env_quote(value: str) -> str:
+    """A literal value in .env: single quotes keep Compose from expanding $."""
+    if "'" in value or "\n" in value:
+        raise ProfileError("[smtp] username and sender cannot contain a single quote")
+    return f"'{value}'"
 
 
 def gen_env(p: dict, s: dict, out: Path) -> None:
@@ -321,28 +364,29 @@ def gen_env(p: dict, s: dict, out: Path) -> None:
         routes.append(f"{n['tailscale']}={n['ip']['tailscale']}")
     if parts["zerotier"]:
         routes.append(f"{n['zerotier']}={n['ip']['zerotier']}")
-    try:  # the group that may use the Docker socket (the socket proxy runs with it)
-        docker_gid = 0 if sys.platform == "darwin" else os.stat("/var/run/docker.sock").st_gid
-    except OSError:  # Docker Desktop (macOS): the socket in its VM belongs to root
-        docker_gid = 0
-    admin = next(u for u in p["users"] if "admins" in u["groups"])
+    m = p["smtp"]
     env = {
         "COMPOSE_FILE": ":".join(files),
         "DOMAIN": g["domain"], "TZ": g["timezone"],
         "HTTP_PORT": g["http_port"], "HTTPS_PORT": g["https_port"],
-        "HOST_LOGIN": h["login"], "HOST_ACCESS": h["access"], "HOST_TRAPDOOR": h["trapdoor"],
-        "HOST_ZTNET": h["ztnet"],
+        "HOST_LOGIN": h["login"], "HOST_TRAPDOOR": h["trapdoor"],
+        "HOST_ZTNET": h["ztnet"], "HOST_TRAEFIK_MANAGER": h["traefik"],
         "EDGE_SUBNET": n["edge"], "EDGE_DYNAMIC_RANGE": n["dynamic"], "WG_PORT": n["wireguard_port"],
         "IP_TRAEFIK": n["ip"]["traefik"], "IP_TRAEFIK_MANAGER": n["ip"]["traefik_manager"],
         "IP_TRAPDOOR": n["ip"]["trapdoor"], "IP_TAILSCALE": n["ip"]["tailscale"],
         "IP_ZEROTIER": n["ip"]["zerotier"], "IP_ADGUARD": n["ip"]["adguard"],
         "TUNNEL_ROUTES": " ".join(routes), "VPN_CIDRS": ",".join(vpn_cidrs(p)) or "127.0.0.1/32",
-        "ADMIN_GROUP": "admins", "ADMIN_USER": admin["name"],
+        "SMTP_HOST": m["host"], "SMTP_PORT": m["port"], "SMTP_USERNAME": env_quote(m["username"]),
+        "SMTP_FROM": env_quote(m["sender"]), "SMTP_USE_SSL": str(m["scheme"] == "submissions").lower(),
+        "SMTP_USE_TLS": str(m["scheme"] == "submission").lower(),
         "FRAME_ANCESTORS": f"https://{h['start']}:8443" if parts["foyer"] else "",
-        "DOCKER_GID": docker_gid,
     }
+    if parts["zerotier"]:  # ZTNET signs in with Authentik once the profile has an app "ztnet"; empty: off
+        on = any(app["name"] == "ztnet" for app in p["apps"])
+        env["ZTNET_OAUTH_ID"] = "ztnet" if on else ""
+        env["ZTNET_OAUTH_SECRET"] = oidc_secret(out, "ztnet") if on else ""
     env.update({f"{k.upper()}_VERSION": val for k, val in v.items()})
-    secret_keys = ["REDIS_PASSWORD", "CONFIGURATOR_SECRET_KEY", "TD_AGENT_TOKEN", "TD_WEB_API_TOKEN",
+    secret_keys = ["AUTHENTIK_SECRET_KEY", "AUTHENTIK_POSTGRES_PASSWORD", "AUTHENTIK_ADMIN_PASSWORD", "TD_AGENT_TOKEN", "TD_WEB_API_TOKEN",
                    "TD_BACKUP_PASSPHRASE", "CROWDSEC_BOUNCER_KEY", "ZTNET_POSTGRES_PASSWORD",
                    "ZTNET_NEXTAUTH_SECRET", "TS_AUTHKEY"]
     env.update({k: s[k] for k in secret_keys})
@@ -374,7 +418,7 @@ def gen_traefik(p: dict, s: dict, out: Path) -> None:
     ]
     static += ["    http:", "      aliasHeadersStrategy: delete # X_Auth_User must not pass as X-Auth-User"]
     if cs:
-        static.append("      middlewares: [realip@file, crowdsec@file] # before every router, so before Authelia")
+        static.append("      middlewares: [realip@file, crowdsec@file] # before every router, so before the login")
     static += [
         "  internal: # VPN-only: never published; VPN clients reach Traefik's edge address directly",
         '    address: ":8443"',
@@ -411,46 +455,60 @@ def gen_traefik(p: dict, s: dict, out: Path) -> None:
     for old in ("security.yml", "traefik-manager.yml", "headscale.yml", "admin.yml"):
         (d / old).unlink(missing_ok=True)  # parts that were switched off
     vpn = vpn_cidrs(p) or ["127.0.0.1/32"]
-    core = f"""# Generated by setup.sh: the login portal, the configurator, the shared middlewares.
+    core = f"""# Generated by setup.sh: the login (Authentik) and the shared middlewares.
 http:
   routers:
-    authelia: # the login portal: public
+    authentik: # the login site: public
       rule: Host(`{h['login']}`)
       entryPoints: [websecure]
-      service: authelia
+      service: authentik
+      middlewares: [login-headers]
       tls: {tls}
-    configurator: # VPN-only + allow-list + Authelia (admins, 2FA)
-      rule: Host(`{h['access']}`)
-      entryPoints: [internal]
-      service: configurator
-      middlewares: [vpn-only, authelia]
+    authentik-emergency: # the password page of akadmin: VPN clients only
+      rule: Host(`{h['login']}`) && PathRegexp(`(?i)default-authentication-flow`)
+      entryPoints: [websecure]
+      priority: 15000
+      service: authentik
+      middlewares: [vpn-only, login-headers]
+      tls: {tls}
+    authentik-callback: # after signing in, every protected name comes back through this path
+      rule: PathPrefix(`/outpost.goauthentik.io/`)
+      entryPoints: [websecure, internal]
+      priority: 20000
+      service: authentik
       tls: {tls}
   middlewares:
-    authelia:
+    authentik: # the login gate; who may pass: authentik/blueprints/gateway-gates.yaml
       forwardAuth:
-        address: http://authelia:9091/api/authz/forward-auth
+        address: http://authentik-server:9000/outpost.goauthentik.io/auth/traefik
         trustForwardHeader: true
-        authResponseHeaders: [Remote-User, Remote-Groups, Remote-Email, Remote-Name]
+        maxResponseBodySize: 4194304
+        authResponseHeaders: [X-authentik-username, X-authentik-groups, X-authentik-email, X-authentik-name, X-authentik-uid]
+    login-headers:
+      headers:
+        stsSeconds: 15552000
+        contentTypeNosniff: true
     vpn-only: # VPN clients reach Traefik without NAT, so this is their own address
       ipAllowList:
         sourceRange: {json.dumps(vpn)}
   services:
-    authelia: {{loadBalancer: {{servers: [{{url: "http://authelia:9091"}}]}}}}
-    configurator: {{loadBalancer: {{servers: [{{url: "http://configurator:8080"}}]}}}}
+    authentik: {{loadBalancer: {{servers: [{{url: "http://authentik-server:9000"}}]}}}}
 """
     write(d / "core.yml", core)
 
     admin = {"trapdoor": "http://trapdoor-web:8080", "adguard": "http://adguard:3000",
              "start": "http://foyer:80", "ztnet": "http://ztnet:3000"}
+    auto_login = adguard_auto_login(p, s, out)
     routers, services = [], []
     for key, host, _ in admin_hosts(p):
         if key not in admin:
             continue
+        gate = "vpn-only, authentik" + (", adguard-login" if key == "adguard" and auto_login else "")
         routers.append(f"""    {key}:
       rule: Host(`{host}`)
       entryPoints: [internal]
       service: {key}
-      middlewares: [vpn-only, authelia]
+      middlewares: [{gate}]
       tls: {tls}""")
         services.append(f'    {key}: {{loadBalancer: {{servers: [{{url: "{admin[key]}"}}]}}}}')
     if routers:
@@ -471,7 +529,7 @@ http:
       rule: Host(`{h['headscale']}`) && PathPrefix(`/admin`)
       entryPoints: [internal]
       service: headplane
-      middlewares: [vpn-only, authelia]
+      middlewares: [vpn-only, authentik]
       tls: {tls}
   services:
     headscale: {{loadBalancer: {{servers: [{{url: "http://headscale:8080"}}]}}}}
@@ -504,7 +562,8 @@ http:
 """)
         write(t / "crowdsec-bouncer.key", s["CROWDSEC_BOUNCER_KEY"], 0o600)
         write(out / "crowdsec" / "acquis.yaml", "filenames: [/var/log/traefik/access.log]\nlabels: {type: traefik}\n"
-              "---\nfilenames: [/var/log/authelia/authelia.log]\nlabels: {type: authelia}\n")
+              "---\n# Authentik's log, from Docker's syslog driver over loopback (compose.crowdsec.yml)\n"
+              "source: syslog\nlisten_addr: 0.0.0.0\nlisten_port: 4514\nmax_message_len: 32768\nlabels: {type: syslog}\n")
 
     if parts["traefik_manager"]:
         write(d / "traefik-manager.yml", f"""# Generated by setup.sh. Kept out of services.yml on purpose: Traefik Manager edits only
@@ -515,7 +574,7 @@ http:
       rule: Host(`{h['traefik']}`)
       entryPoints: [internal]
       service: traefik-manager
-      middlewares: [vpn-only, authelia]
+      middlewares: [vpn-only, authentik]
       tls: {tls}
     traefik-manager-api:
       rule: PathPrefix(`/api`)
@@ -536,18 +595,64 @@ http:
     gen_profile_services(p, d)
 
 
+ADGUARD_GATE_USER = "authentik"
+
+
+def adguard_auto_login(p: dict, s: dict, out: Path) -> bool:
+    """AdGuard Home has no OpenID Connect: behind Authentik, Traefik signs in to it with a user of its own."""
+    path = out / "traefik" / "dynamic" / "adguard-login.yml"
+    conf = out / "data" / "adguard" / "conf" / "AdGuardHome.yaml"
+    # AdGuard owns its config after the first start. One made before this user existed keeps its login page.
+    known = not conf.exists() or re.search(rf"^\s*- name: {ADGUARD_GATE_USER}(\s|$)", conf.read_text(), re.M)
+    if not p["parts"]["adguard"] or not known:
+        path.unlink(missing_ok=True)
+        return False
+    basic = base64.b64encode(f"{ADGUARD_GATE_USER}:{s['ADGUARD_GATE_PASSWORD']}".encode()).decode()
+    text = f"""# Generated by setup.sh. AdGuard Home has no OpenID Connect, so Traefik signs in to it for whoever
+# Authentik let through. Use this middleware only AFTER authentik: alone it opens AdGuard to everyone.
+http:
+  middlewares:
+    adguard-login:
+      headers:
+        customRequestHeaders:
+          Authorization: "Basic {basic}"
+          Cookie: "" # an old AdGuard cookie in the browser would win over the line above
+"""
+    if path.exists() and path.read_text() == text:
+        return True
+    # Traefik runs as root without the right to read other users' private files, and one unreadable
+    # file stops its whole file provider: so group root, in place before Traefik sees the file.
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    tmp = out / "traefik" / ".adguard-login.new"
+    write(tmp, text, 0o640 if root else 0o644)
+    if root:
+        os.chown(tmp, 1000, 0)
+    tmp.replace(path)
+    return True
+
+
 def gen_profile_services(p: dict, d: Path) -> None:
     tls = tls_of(p)
     routers, services = [], []
     for sv in p["services"]:
         name = sv["name"]
-        mw = (["vpn-only"] if not sv["public"] else []) + (["authelia"] if sv["login"] else [])
+        mw = (["vpn-only"] if not sv["public"] else []) + (["authentik"] if sv["login"] else [])
         r = [f"    {name}:", f"      rule: Host(`{sv['host']}`)",
              f"      entryPoints: [{'websecure' if sv['public'] else 'internal'}]",
              f"      service: {name}", f"      tls: {tls}"]
         if mw:
             r.insert(4, f"      middlewares: {json.dumps(mw)}")
         routers.append("\n".join(r))
+        if sv["login"] and (sv["open_paths"] or sv["open_rule"]):
+            # In Traefik, not in Authentik: phone apps keep working while Authentik restarts.
+            alts = [f"Path(`{x[1:]}`)" if x.startswith("=") else f"PathPrefix(`{x}`)" for x in sv["open_paths"]]
+            alts += [f"({sv['open_rule']})"] if sv["open_rule"] else []
+            routers.append("\n".join([
+                f"    {name}-open: # no login gate here: the app checks its own tokens on these paths",
+                "      rule: " + yq(f"Host(`{sv['host']}`) && (" + " || ".join(alts) + ")"),
+                f"      entryPoints: [{'websecure' if sv['public'] else 'internal'}]",
+                "      priority: 10000", f"      service: {name}"]
+                + ([] if sv["public"] else ["      middlewares: [vpn-only]"]) + [f"      tls: {tls}"]))
         hc = f"healthCheck: {{path: {yq(sv['health'])}, interval: 15s, timeout: 3s}}"
         paths = {}
         if sv["address"]:
@@ -577,158 +682,202 @@ def gen_profile_services(p: dict, d: Path) -> None:
     write(d / "profile-services.yml", body)  # comments only without services: `http: {}` is an error
 
 
-def gen_authelia(p: dict, s: dict, out: Path, reset: bool) -> None:
-    g, h = p["gateway"], p["hosts"]
-    a = out / "authelia"
-    m = a / "managed"
-    (a / "logs").mkdir(parents=True, exist_ok=True)
-    smtp = p.get("smtp", {})
-    if smtp.get("address"):
-        notifier = f"""notifier:
-  smtp:
-    address: {yq(smtp['address'])}
-    username: {yq(smtp.get('username', ''))}
-    password: {yq(smtp.get('password', ''))}
-    sender: {yq(smtp.get('sender', 'Authelia <' + g['email'] + '>'))}"""
-    else:
-        notifier = """notifier: # no [smtp] in the profile: messages (2FA registration links) go to this file
-  filesystem:
-    filename: /config/notification.txt"""
-    start = f"https://{h['start']}:8443" if p["parts"]["foyer"] else f"https://{h['login']}"
-    write(a / "configuration.yml", f"""# Generated by setup.sh from gateway.toml (secrets: secrets.env). Rules, users and OIDC clients
-# are in managed/, edited in the configurator. Authelia reads every file through its template
-# filter: never write two opening curly braces in a row here.
-theme: auto
-server:
-  address: 'tcp://0.0.0.0:9091/'
-log:
-  level: info
-  format: json
-  file_path: /config/logs/authelia.log
-  keep_stdout: true
-totp:
-  issuer: {g['domain']}
-identity_validation:
-  reset_password:
-    jwt_secret: {yq(s['AUTHELIA_JWT_SECRET'])}
-authentication_backend:
-  file:
-    path: /config/managed/users.yml
-    watch: true
-    search:
-      email: true
-    password:
-      algorithm: argon2
-password_policy:
-  standard:
-    enabled: true
-    min_length: 12
-session:
-  secret: {yq(s['AUTHELIA_SESSION_SECRET'])}
-  cookies:
-    - domain: {yq(g['domain'])}
-      authelia_url: 'https://{h['login']}'
-      default_redirection_url: '{start}'
-  redis:
-    host: redis
-    port: 6379
-regulation:
-  max_retries: 3
-  find_time: 2m
-  ban_time: 10m
-storage:
-  encryption_key: {yq(s['AUTHELIA_STORAGE_KEY'])}
-  local:
-    path: /config/db.sqlite3
-{notifier}
-identity_providers:
-  oidc:
-    hmac_secret: {yq(s['AUTHELIA_OIDC_HMAC'])}
-""", 0o600)
+def gen_authentik(p: dict, s: dict, out: Path) -> None:
+    """The login: flows (templates), gates, apps and people as blueprints Authentik applies itself."""
+    a = out / "authentik"
+    bp = a / "blueprints"
+    sec = a / "secrets"
+    write(sec / "smtp_password", p["smtp"]["password"], 0o600)
+    for app in p["apps"]:  # one client secret per app, kept between runs
+        oidc_secret(out, app["name"])
+    for d in ("data", "postgres", "backups"):
+        (out / "data" / "authentik" / d).mkdir(parents=True, exist_ok=True)
+    shutil.copy(TEMPLATES / "scripts" / "authentik-backup.sh", out / "scripts" / "authentik-backup.sh")
 
-    # managed/: the configurator owns these after the first run.
-    vpn = vpn_cidrs(p) or ["127.0.0.1/32"]
-    admin_list = [host for _, host, _ in admin_hosts(p) if host != h["access"]]
-    rules = [f"""    - domain: {h['login']} # OIDC and discovery must stay public
-      resources: ['^/\\.well-known/openid-configuration$', '^/jwks\\.json$', '^/api/oidc/.*']
-      policy: bypass
-    - domain: {h['login']}
-      policy: one_factor
-    - domain: {h['access']} # the configurator: admins, on the VPN, with 2FA
-      networks: [vpn]
-      subject: 'group:admins'
-      policy: two_factor
-    - domain: {h['access']}
-      policy: deny"""]
-    if admin_list:
-        rules.append(f"""    - domain: {json.dumps(admin_list)} # the other admin pages: the same
-      networks: [vpn]
-      subject: 'group:admins'
-      policy: two_factor""")
-    if p["parts"]["headscale"]:
-        rules.append(f"""    - domain: {h['headscale']} # Headplane
-      resources: ['^/admin([/?].*)?$']
-      networks: [vpn]
-      subject: 'group:admins'
-      policy: two_factor""")
-    for sv in p["services"]:
-        if sv["login"]:
-            subj = json.dumps([f"group:{grp}" for grp in sv["groups"]])
-            net = "\n      networks: [vpn]" if not sv["public"] else ""
-            rules.append(f"""    - domain: {sv['host']} # {sv['title']}{net}
-      subject: {subj}
-      policy: two_factor""")
-    write(m / "access_control.yml", f"""# Starting rules, generated once by setup.sh; edit them in the configurator.
-access_control:
-  default_policy: deny
-  networks:
-    - name: vpn
-      networks: {json.dumps(vpn)}
-  rules:
-""" + "\n".join(rules) + "\n", once=not reset)
+    bp.mkdir(parents=True, exist_ok=True)
+    for f in sorted((TEMPLATES / "blueprints").glob("*.yaml")):
+        publish(bp / f.name, f.read_text())
+    publish(bp / "gateway-people.yaml", people_blueprint(p))
+    publish(bp / "gateway-gates.yaml", gates_blueprint(p))
+    publish(bp / "gateway-apps.yaml", apps_blueprint(p))
 
-    users = ["users:"]
+
+def publish(path: Path, text: str) -> None:
+    """Authentik applies a blueprint as soon as the file changes, so replace it in one step."""
+    if path.exists() and path.read_text() == text:
+        return
+    tmp = path.with_name(f".{path.name}.new")
+    write(tmp, text)
+    tmp.replace(path)
+
+
+FLOWS = """      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+"""
+
+
+def all_groups(p: dict) -> list[str]:
+    names = {g for u in p["users"] for g in u["groups"]}
+    names |= {g for x in p["services"] + p["apps"] for g in x["groups"]}
+    return ["admins"] + sorted(names - {"admins"})
+
+
+def people_blueprint(p: dict) -> str:
+    body = """# Generated by setup.sh: the groups and people of gateway.toml. "created" means once: afterwards
+# they are yours to change in Authentik (Admin interface > Directory), setup.sh leaves them alone.
+# Nobody gets a password: people sign in with an emailed code or a passkey.
+version: 1
+metadata:
+  name: Custom - People
+entries:
+"""
+    for g in all_groups(p):
+        body += f"  - model: authentik_core.group\n    id: group-{g}\n    state: {'present' if g == 'admins' else 'created'}\n"
+        body += f"    identifiers: {{name: {yq(g)}}}\n"
+        if g == "admins":
+            body += "    attrs: {is_superuser: true} # may open Authentik's own admin interface\n"
     for u in p["users"]:
-        users += [f"  {u['name']}:", f"    displayname: {yq(u['display_name'])}", f"    email: {yq(u['email'])}",
-                  f"    groups: {json.dumps(u['groups'])}", "    disabled: false",
-                  f"    password: {yq(argon2_hash(p, out, u))}"]
-    write(m / "users.yml", "# Generated once by setup.sh; manage users in the configurator.\n" + "\n".join(users) + "\n",
-          0o600, once=not reset)
-    write(m / "oidc_clients.yml", f"""# Authelia needs one client while OIDC is on; add real ones in the configurator (presets for
-# common apps), then delete this placeholder there.
-identity_providers:
-  oidc:
-    clients:
-      - client_id: 'placeholder'
-        client_name: 'Placeholder (delete me)'
-        public: true
-        authorization_policy: 'two_factor'
-        require_pkce: true
-        pkce_challenge_method: 'S256'
-        redirect_uris: ['https://{h['login']}/placeholder']
-        scopes: ['openid', 'profile']
-        token_endpoint_auth_method: 'none'
-""", once=not reset)
-    write(m / "oidc_jwks.yml", """# The OIDC signing key; the private key is a file in secrets/jwks/ (rotate on the Keys page).
-identity_providers:
-  oidc:
-    jwks:
-      - key_id: 'main'
-        algorithm: 'RS256'
-        use: 'sig'
-        key: {{ secret "/config/managed/secrets/jwks/main.pem" | mindent 10 "|" | msquote }}
-""", once=not reset)
-    key = m / "secrets" / "jwks" / "main.pem"
-    if not key.exists():
-        tmp = out / "secrets" / "jwks-tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-        uid = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "0:0"
-        run(["docker", "run", "--rm", "-u", uid, "-v", f"{tmp}:/out", f"authelia/authelia:{p['versions']['authelia']}",
-             "authelia", "crypto", "pair", "rsa", "generate", "--bits", "2048", "--directory", "/out"])
-        key.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(tmp / "private.pem", key)
-        key.chmod(0o600)
-        shutil.rmtree(tmp)
+        refs = ", ".join(f"!KeyOf group-{g}" for g in u["groups"])
+        body += f"""  - model: authentik_core.user
+    state: created
+    identifiers: {{username: {yq(u['name'])}}}
+    attrs:
+      name: {yq(u['display_name'])}
+      email: {yq(u['email'])}
+      groups: [{refs}]
+"""
+    return body
+
+
+def access_bindings(target: str, groups: list[str]) -> str:
+    return "".join(f"""  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf {target}
+      group: !Find [authentik_core.group, [name, {yq(g)}]]
+      order: {i}
+""" for i, g in enumerate(groups))
+
+
+def gates_blueprint(p: dict) -> str:
+    """Login gates (Traefik's forward-auth): one per admin page and per service with login."""
+    body = f"""# Generated by setup.sh: the login gates in front of websites (Traefik's middleware "authentik").
+# gate-admin covers public names under the domain that have no gate of their own: admins only, so a
+# route you add by hand is closed to everyone else until you say otherwise. It does not match names
+# with a port, so every page on :8443 has its own gate (without one, Authentik answers 404).
+version: 1
+metadata:
+  name: Custom - Gates
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {{name: Custom - People}}
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {{name: Custom - Login with email code}}
+      required: true
+  - model: authentik_providers_proxy.proxyprovider
+    id: gate-admin
+    identifiers: {{name: gate-admin}}
+    attrs:
+      mode: forward_domain
+      external_host: {yq('https://' + p['hosts']['login'])}
+      cookie_domain: {yq(p['gateway']['domain'])}
+{FLOWS}      access_token_validity: hours=4
+  - model: authentik_core.application
+    id: app-admin
+    identifiers: {{slug: gate-admin}}
+    attrs:
+      name: Everything else
+      provider: !KeyOf gate-admin
+      policy_engine_mode: any
+      meta_hide: true
+""" + access_bindings("app-admin", ["admins"])
+    refs = ["!KeyOf gate-admin"]
+    pages = [(f"admin-{key}", host, title, False, ["admins"]) for key, host, title in admin_hosts(p)]
+    if p["parts"]["headscale"]:
+        pages.append(("admin-headplane", p["hosts"]["headscale"], "Tailnet (Headplane)", False, ["admins"]))
+    pages += [(sv["name"], sv["host"], sv["title"], sv["public"], sv["groups"]) for sv in p["services"] if sv["login"]]
+    for name, host, title, public, groups in pages:
+        gid = f"gate-{name}"
+        url = f"https://{host}" + ("" if public else ":8443")
+        launch = url + ("/admin" if name == "admin-headplane" else "/")
+        refs.append(f"!KeyOf {gid}")
+        body += f"""  - model: authentik_providers_proxy.proxyprovider
+    id: {gid}
+    identifiers: {{name: {gid}}}
+    attrs:
+      mode: forward_single
+      external_host: {yq(url)}
+{FLOWS}      access_token_validity: hours=4
+  - model: authentik_core.application
+    id: app-{name}
+    identifiers: {{slug: {gid}}}
+    attrs:
+      name: {yq(title)}
+      provider: !KeyOf {gid}
+      policy_engine_mode: any
+      meta_launch_url: {yq(launch)}
+""" + access_bindings(f"app-{name}", groups)
+    return body + f"""  - model: authentik_outposts.outpost # the part of Authentik that answers Traefik; it serves only what is listed
+    identifiers: {{managed: goauthentik.io/outposts/embedded}}
+    attrs:
+      providers: [{', '.join(refs)}]
+"""
+
+
+def apps_blueprint(p: dict) -> str:
+    """Apps that sign people in themselves, with OpenID Connect ([[apps]])."""
+    body = """# Generated by setup.sh from [[apps]]: apps that sign in with OpenID Connect.
+# In the app: issuer https://<login host>/application/o/<name>/, client id <name>, secret from
+# authentik/secrets/oidc/<name>. App by app: docs/guide.md, Apps with their own sign-in.
+version: 1
+metadata:
+  name: Custom - Apps
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {name: Custom - People}
+      required: true
+  # Authentik reports every address as unverified; some apps then refuse to link an existing account.
+  # Here it is verified: people sign in with a code sent to it, and only admins can change it.
+  - model: authentik_providers_oauth2.scopemapping
+    id: email-verified
+    identifiers: {name: Custom - Verified email}
+    attrs:
+      scope_name: email
+      expression: |
+        return {"email": request.user.email, "email_verified": True}
+"""
+    scope = "        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-%s]]\n"
+    for app in p["apps"]:
+        n = app["name"]
+        uris = "".join(f"        - {{matching_mode: strict, url: {yq(u)}}}\n" for u in app["redirect_uris"])
+        body += f"""  - model: authentik_providers_oauth2.oauth2provider
+    id: provider-{n}
+    identifiers: {{name: {n}}}
+    attrs:
+      client_type: confidential
+      client_id: {n}
+      client_secret: !File /secrets/oidc/{n}
+      redirect_uris:
+{uris}      grant_types: [authorization_code]
+{FLOWS}      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      sub_mode: {app['user_id']}
+      issuer_mode: per_provider
+      include_claims_in_id_token: true
+      property_mappings:
+{''.join(scope % x for x in ('openid', 'profile'))}        - !KeyOf email-verified
+  - model: authentik_core.application
+    id: app-{n}
+    identifiers: {{slug: {n}}}
+    attrs:
+      name: {yq(app['title'])}
+      provider: !KeyOf provider-{n}
+      policy_engine_mode: any
+      meta_launch_url: {yq(app['url'])}
+""" + access_bindings(f"app-{n}", app["groups"])
+    return body
 
 
 def gen_headscale(p: dict, s: dict, out: Path) -> None:
@@ -779,7 +928,7 @@ integration:
 """, 0o600)
 
 
-def gen_adguard(p: dict, out: Path) -> None:
+def gen_adguard(p: dict, gate_password: str, out: Path) -> None:
     """AdGuard Home's config, once: afterwards AdGuard owns it (its web UI edits it)."""
     path = out / "data" / "adguard" / "conf" / "AdGuardHome.yaml"
     if path.exists():
@@ -797,6 +946,8 @@ http:
 users:
   - name: {admin['name']}
     password: {bcrypt_hash(out, admin)}
+  - name: {ADGUARD_GATE_USER} # Traefik signs in with it (traefik/dynamic/adguard-login.yml)
+    password: {bcrypt_hash(out, {"name": ADGUARD_GATE_USER, "password": gate_password})}
 dns:
   bind_hosts: [0.0.0.0]
   port: 53
@@ -841,15 +992,18 @@ def gen_foyer(p: dict, out: Path) -> None:
         icon: {icon(sv['icon'])}
         embed: false
         link: {{ type: domain, value: "https://{sv['host']}{port}" }}""")
-    icons = {"access": "authelia", "trapdoor": "wireguard", "traefik": "traefik-manager", "adguard": "adguard",
+    icons = {"trapdoor": "wireguard", "traefik": "traefik-manager", "adguard": "adguard",
              "start": "home", "ztnet": "zerotier"}
-    admin = []
+    admin = [f"""      - name: "Login and people (Authentik)"
+        icon: {icon("authentik")}
+        embed: false
+        link: {{ type: domain, value: "https://{p['hosts']['login']}/if/admin/" }}"""]
     for key, host, title in admin_hosts(p):
         if key == "start":
             continue
         admin.append(f"""      - name: {yq(title)}
         icon: {icon(icons[key])}
-        embed: {'true' if key in ('trapdoor', 'access') else 'false'}
+        embed: {'true' if key == 'trapdoor' else 'false'}
         link: {{ type: domain, value: "https://{host}:8443" }}""")
     if p["parts"]["headscale"]:
         admin.append(f"""      - name: "Tailnet (Headplane)"
@@ -936,7 +1090,7 @@ def fix_owners(p: dict, out: Path) -> None:
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         say("not root: skipping ownership (on the server, run setup.sh with sudo)")
         return
-    own = {"authelia": 1000, "data/redis": 1000, "data/trapdoor/web": 10001}
+    own = {"authentik": 1000, "data/authentik/data": 1000, "data/authentik/backups": 1000, "data/trapdoor/web": 10001}
     if p["parts"]["traefik_manager"]:
         own.update({"data/traefik-manager": 1000, "traefik/dynamic": 1000})
     for rel, uid in own.items():
@@ -944,7 +1098,7 @@ def fix_owners(p: dict, out: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)
         for root, dirs, files in os.walk(path):
             for x in [root] + [os.path.join(root, f) for f in dirs + files]:
-                os.chown(x, uid, uid)
+                os.chown(x, uid, 0 if x.endswith("/adguard-login.yml") else uid)  # Traefik reads it as group root
     key = out / "traefik" / "crowdsec-bouncer.key"
     if key.exists():
         os.chown(key, 0, 0)
@@ -964,14 +1118,17 @@ def generate(args) -> None:
     gen_env(p, s, out)
     (out / "scripts").mkdir(exist_ok=True)
     shutil.copy(TEMPLATES / "scripts" / "tunnel-nat.sh", out / "scripts" / "tunnel-nat.sh")
-    for d in ("data/letsencrypt", "data/logs/traefik", "data/redis"):
+    for d in ("data/letsencrypt", "data/logs/traefik"):
         (out / d).mkdir(parents=True, exist_ok=True)
     say(".env: " + load_env(out / ".env")["COMPOSE_FILE"])
     step("Traefik")
     gen_traefik(p, s, out)
     say(f"{len(p['services'])} service(s) from the profile, routes: {load_env(out / '.env')['TUNNEL_ROUTES'] or 'none'}")
-    step("Authelia (password hashes and the signing key use the Authelia image)")
-    gen_authelia(p, s, out, args.reset_managed)
+    step("Authentik")
+    gen_authentik(p, s, out)
+    say(f"{len(p['users'])} people, {sum(x['login'] for x in p['services'])} service(s) behind the login, {len(p['apps'])} app(s) with their own sign-in")
+    if not p["smtp"]["address"]:
+        say("WARNING: no [smtp]: nobody can receive a sign-in code. Only one-time links and passkeys work.")
     if p["parts"]["trapdoor"]:
         step("trapdoor")
         gen_trapdoor(p, out)
@@ -980,7 +1137,7 @@ def generate(args) -> None:
         gen_headscale(p, s, out)
     if p["parts"]["adguard"]:
         step("AdGuard Home")
-        gen_adguard(p, out)
+        gen_adguard(p, s["ADGUARD_GATE_PASSWORD"], out)
     if p["parts"]["foyer"]:
         step("foyer")
         gen_foyer(p, out)
@@ -1021,6 +1178,47 @@ def wait_healthy(out: Path, service: str, timeout: int = 120) -> None:
     raise RuntimeError(f"{service} is not healthy after {timeout}s: docker compose logs {service}")
 
 
+BLUEPRINT_SQL = ("select replace(path,'custom/',''), status from authentik_blueprints_blueprintinstance "
+                 "where path like 'custom/%' order by 1")
+
+
+def blueprint_status(out: Path) -> dict[str, str]:
+    """{file: status} of our blueprints; empty while the database is still being set up."""
+    txt = compose(out, "exec", "-T", "authentik-postgres", "psql", "-U", "authentik", "-Atc", BLUEPRINT_SQL, check=False)
+    return dict(line.split("|", 1) for line in txt.splitlines() if "|" in line)
+
+
+def wait_blueprints(out: Path, timeout: int = 600) -> None:
+    want = {f.name for f in (out / "authentik" / "blueprints").glob("*.yaml") if not f.name.startswith(".")}
+    for service in ("authentik-server", "authentik-worker"):
+        wait_healthy(out, service, timeout)
+    end, retried = time.time() + timeout, False
+    while True:
+        st = blueprint_status(out)
+        bad = sorted(f for f in want if st.get(f) != "successful")
+        if not bad:
+            return
+        # One that depends on another may lose the race at the first start: apply it again, once.
+        if not retried and want <= set(st) and all(st[f] == "error" for f in bad):
+            retried = True
+            for f in bad:
+                compose(out, "exec", "-T", "authentik-worker", "ak", "apply_blueprint", f"custom/{f}", check=False)
+            continue
+        if time.time() > end or (retried and any(st.get(f) == "error" for f in bad)):
+            raise RuntimeError("blueprints not applied: " + ", ".join(f"{f} ({st.get(f, 'not seen')})" for f in bad)
+                               + "; see docker compose logs authentik-worker")
+        time.sleep(5)
+
+
+def one_time_link(out: Path, host: str, user: str) -> str:
+    """Signs a person in once, without a code: how a new admin gets to add a second factor."""
+    txt = compose(out, "exec", "-T", "authentik-worker", "ak", "create_recovery_key", "30", user)
+    found = re.search(r"/recovery/use-token/[^\s\"']+", txt)
+    if not found:
+        raise RuntimeError("authentik-worker did not return a one-time link")
+    return f"https://{host}{found.group(0)}"
+
+
 def bootstrap(args) -> None:
     p = load_profile(args.profile)
     out = args.out.resolve()
@@ -1029,6 +1227,11 @@ def bootstrap(args) -> None:
     admin = next(u for u in p["users"] if "admins" in u["groups"])
     done = []
 
+    step("Authentik (the first start takes a few minutes)")
+    wait_blueprints(out)
+    say("flows, gates, apps and people are in place")
+    link = one_time_link(out, h["login"], admin["name"])
+
     if parts["trapdoor"]:
         step("trapdoor")
         wait_healthy(out, "trapdoor-web")
@@ -1036,7 +1239,7 @@ def bootstrap(args) -> None:
         if not re.search(rf"^{re.escape(admin['name'])}\s", users, re.M):
             subprocess.run(["docker", "compose", "exec", "-T", "trapdoor-web", "trapdoor", "user", "add", admin["name"]],
                            cwd=out, input=admin["password"] + "\n", text=True, check=True, capture_output=True)
-            say(f"admin {admin['name']} created (same password as Authelia)")
+            say(f"admin {admin['name']} created (password: secrets.env)")
         api = ["-H", f"Authorization: Bearer {s['TD_WEB_API_TOKEN']}", "-H", "Content-Type: application/json"]
         servers = json.loads(edge_curl(out, *api, "http://trapdoor-web:8080/api/v1/servers"))
         if not any(x.get("id") == "wg0" for x in servers):
@@ -1102,7 +1305,7 @@ def bootstrap(args) -> None:
 
     step("summary")
     print(f"""
-  Public:     https://{h['login']}            (sign in: {admin['name']} / password below)""")
+  Public:     https://{h['login']}            the login: username, then the code from your mailbox""")
     for sv in p["services"]:
         if sv["public"]:
             print(f"              https://{sv['host']}   {sv['title']}")
@@ -1112,13 +1315,18 @@ def bootstrap(args) -> None:
     for sv in p["services"]:
         if not sv["public"]:
             print(f"              https://{sv['host']}:8443   {sv['title']}")
-    print("\n  Users and passwords (also in secrets.env):")
-    for u in p["users"]:
-        print(f"              {u['name']:<12} {u['password']}")
+    print("\n  Passwords (also in secrets.env; signing in at the login site needs none):")
+    if parts["trapdoor"] or parts["adguard"]:
+        print(f"              {admin['name']:<12} {admin['password']}   trapdoor's own login; AdGuard's too, if it ever asks")
+    print(f"              {'akadmin':<12} {s['AUTHENTIK_ADMIN_PASSWORD']}   emergencies only, on the VPN:")
+    print(f"              {'':<12} https://{h['login']}/if/flow/default-authentication-flow/")
     print("\n  Files for you:")
     for d in done:
         print(f"              {d}")
-    print(f"\n  First 2FA registration: the link is in {out}/authelia/notification.txt until [smtp] is set.")
+    print(f"""
+  Your first sign-in, {admin['name']}: this link works once, for 30 minutes. Then add a passkey or an
+  authenticator app AND recovery codes (Settings > MFA Devices): without one, admins are refused.
+              {link}""")
 
 
 def check(args) -> None:
@@ -1127,21 +1335,13 @@ def check(args) -> None:
     step("docker compose config")
     compose(out, "config", "-q")
     say("ok")
-    step("authelia validate-config")
-    a = out / "authelia"
-    res = subprocess.run(["docker", "run", "--rm", "-v", f"{a}:/config",
-                          "-e", "X_AUTHELIA_CONFIG_FILTERS=template",
-                          f"authelia/authelia:{p['versions']['authelia']}", "authelia", "validate-config",
-                          "--config", "/config/configuration.yml,/config/managed/access_control.yml,"
-                          "/config/managed/oidc_clients.yml,/config/managed/oidc_jwks.yml"],
-                         capture_output=True, text=True)
-    print(textwrap_indent(res.stdout + res.stderr))
-    if res.returncode != 0:
-        sys.exit(1)
-
-
-def textwrap_indent(t: str) -> str:
-    return "\n".join("  " + line for line in t.strip().splitlines())
+    step("Authentik blueprints")
+    if not compose(out, "ps", "-q", "--status", "running", "authentik-worker", check=False).strip():
+        say("not running: start the stack, then run check again to see that Authentik accepts them")
+        return
+    wait_blueprints(out)
+    for f, st in blueprint_status(out).items():
+        say(f"{f}: {st}")
 
 
 def main() -> None:
@@ -1149,8 +1349,6 @@ def main() -> None:
     ap.add_argument("command", nargs="?", default="generate", choices=["generate", "bootstrap", "check"])
     ap.add_argument("--profile", type=Path, default=HERE / "gateway.toml")
     ap.add_argument("--out", type=Path, default=HERE.parent / "deploy")
-    ap.add_argument("--reset-managed", action="store_true",
-                    help="also rewrite authelia/managed/ (rules, users, OIDC) from the profile")
     args = ap.parse_args()
     try:
         {"generate": generate, "bootstrap": bootstrap, "check": check}[args.command](args)

@@ -21,6 +21,9 @@ services:
       COOKIE_SECURE: "true"
       TRUSTED_PROXIES: ${IP_TRAEFIK}/32
       TZ: ${TZ}
+      # Only used once you switch on OpenID Connect in its settings (docs/guide.md, section 7).
+      OIDC_REDIRECT_URI: https://${HOST_TRAEFIK_MANAGER}:8443/auth/oidc/callback
+    extra_hosts: ["${HOST_LOGIN}:${IP_TRAEFIK}"] # Authentik through Traefik, not out and back in
     volumes:
       - ./traefik/dynamic:/app/dynamic
       - ./data/traefik-manager/config:/app/config

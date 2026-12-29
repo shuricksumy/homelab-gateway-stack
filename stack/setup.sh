@@ -2,7 +2,7 @@
 # Homelab gateway setup: gateway.toml → ../deploy, ready for `docker compose up -d`.
 #
 #   ./setup.sh                 generate (safe to run again after editing gateway.toml)
-#   ./setup.sh check           validate the generated files (compose, Authelia)
+#   ./setup.sh check           validate the generated files (compose; Authentik's blueprints once it runs)
 #   ./setup.sh bootstrap       after `docker compose up -d`: users, VPN server, tunnel keys
 #   ./setup.sh --help          every option
 #

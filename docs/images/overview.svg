@@ -69,8 +69,8 @@
     <text x="560" y="158" class="t s" text-anchor="middle" font-weight="600">🌐 Traefik</text>
     <text x="560" y="176" class="m xs" text-anchor="middle">:443 public · :8443 VPN</text>
     <rect x="670" y="136" width="160" height="52" rx="10" class="card"/>
-    <text x="750" y="158" class="t s" text-anchor="middle" font-weight="600">🔐 Authelia</text>
-    <text x="750" y="176" class="m xs" text-anchor="middle">who? may they? 2FA</text>
+    <text x="750" y="158" class="t s" text-anchor="middle" font-weight="600">🔐 Authentik</text>
+    <text x="750" y="176" class="m xs" text-anchor="middle">email code or passkey</text>
     <path d="M452 162h24" stroke="#9fb6c8" stroke-width="1.6" marker-end="url(#a)"/>
     <path d="M642 162h24" stroke="#9fb6c8" stroke-width="1.6" marker-end="url(#a)"/>
   </g>
@@ -90,11 +90,11 @@
   <!-- admin pages -->
   <rect x="580" y="256" width="268" height="172" rx="12" class="card" stroke="#3b6b8f"/>
   <text x="596" y="282" class="t s" font-weight="600">🙈 VPN-only admin pages</text>
-  <text x="596" y="304" class="m xs">trapdoor · access rules · Traefik Manager</text>
-  <text x="596" y="322" class="m xs">AdGuard · Headplane · start page</text>
+  <text x="596" y="304" class="m xs">trapdoor · Traefik Manager · start page</text>
+  <text x="596" y="322" class="m xs">AdGuard · Headplane</text>
   <rect x="596" y="338" width="236" height="74" rx="9" class="pill"/>
   <text x="610" y="358" class="t xs">entry point :8443, never published</text>
-  <text x="610" y="376" class="t xs">VPN allow-list → Authelia (2FA)</text>
+  <text x="610" y="376" class="t xs">VPN allow-list → Authentik (2 factors)</text>
   <text x="610" y="394" class="t xs">→ the page's own login</text>
 
   <!-- dns + setup -->

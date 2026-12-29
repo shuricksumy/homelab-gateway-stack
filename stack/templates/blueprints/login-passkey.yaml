@@ -1,0 +1,65 @@
+# Passkey button on the login page: one touch replaces username, email code and second factor.
+# A passkey is something you have (the phone or key) plus fingerprint, face or PIN, and it only
+# works on this login host, so it is safe on a public computer (scan the QR code with a phone).
+# Undo: set passwordless_flow below to null and apply again. Email codes are not affected.
+version: 1
+metadata:
+  name: Custom - Login with passkey
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {name: Custom - Login with email code}
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {name: Default - WebAuthn MFA setup flow}
+      required: true
+
+  # --- Signing in ---
+  - model: authentik_flows.flow
+    id: flow
+    identifiers: {slug: login-passkey}
+    attrs:
+      name: Login with passkey
+      title: Sign in with a passkey
+      designation: authentication
+      authentication: none
+
+  - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+    id: passkey
+    identifiers: {name: login-passkey-verify}
+    attrs:
+      device_classes: [webauthn]
+      not_configured_action: deny
+      configuration_stages: []
+      last_auth_threshold: seconds=0
+      webauthn_user_verification: required    # fingerprint, face or PIN every time
+
+  - model: authentik_flows.flowstagebinding
+    identifiers: {target: !KeyOf flow, stage: !KeyOf passkey, order: 10}
+  - model: authentik_flows.flowstagebinding
+    identifiers:
+      target: !KeyOf flow
+      stage: !Find [authentik_stages_user_login.userloginstage, [name, login-email-code-login]]
+      order: 100
+
+  # The button on the login page
+  - model: authentik_stages_identification.identificationstage
+    identifiers: {name: login-email-code-identification}
+    attrs:
+      user_fields: [username, email]
+      passwordless_flow: !KeyOf flow
+
+  # --- Adding a passkey (Settings > MFA Devices) ---
+  - model: authentik_stages_authenticator_webauthn.authenticatorwebauthnstage
+    identifiers: {name: default-authenticator-webauthn-setup}
+    attrs:
+      resident_key_requirement: required      # stored on the device, so no username is needed
+      user_verification: required
+  # A passkey is a full login, so adding one needs a fresh email code. Otherwise a session
+  # left open on a public computer could be turned into permanent access.
+  - model: authentik_flows.flowstagebinding
+    identifiers:
+      target: !Find [authentik_flows.flow, [slug, default-authenticator-webauthn-setup]]
+      stage: !Find [authentik_stages_authenticator_validate.authenticatorvalidatestage, [name, login-email-code-verify]]
+      order: -10

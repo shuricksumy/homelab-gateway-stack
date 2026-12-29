@@ -1,0 +1,29 @@
+# The built-in password login (user akadmin) is an emergency door only: VPN clients, nobody else.
+# Traefik blocks the same page (traefik/dynamic/core.yml); this is the second lock.
+# No VPN either? Over SSH: docker compose exec authentik-worker ak create_recovery_key 10 akadmin
+version: 1
+metadata:
+  name: Custom - Emergency password login
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers: {name: Default - Authentication flow}
+      required: true
+  - model: authentik_flows.flow
+    id: password-login
+    identifiers: {slug: default-authentication-flow}
+  - model: authentik_policies_expression.expressionpolicy
+    id: vpn-only
+    identifiers: {name: emergency-login-vpn-only}
+    attrs:
+      expression: !Format
+        - |
+          client = ip_address(str(ak_client_ip).removeprefix("::ffff:"))
+          return any(client in ip_network(net) for net in "%s".split(","))
+        - !Env [SITE_VPN_CIDRS, "127.0.0.1/32"]
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf password-login      # !KeyOf, not !Find: applying the file again fails with !Find
+      policy: !KeyOf vpn-only
+      order: 0
+    attrs: {failure_result: false}       # the check itself breaks: refuse

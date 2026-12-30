@@ -332,6 +332,7 @@ only, until it gets its own `[[services]]` entry. A VPN-only name (`:8443`) alwa
 
 **People:** *Admin interface → Directory*. The groups are the ones in the profile. The profile only
 creates people once; a changed email or group there does nothing later, change it in Authentik.
+A second admin takes a few more steps: [Adding another admin](#adding-another-admin).
 
 **Locked out?** On the server: `docker compose exec authentik-worker ak create_recovery_key 30 <name>`
 prints a path that signs that person in once: open it as `https://auth.example.com/recovery/...`.
@@ -409,6 +410,43 @@ Then `setup.sh`, `docker compose up -d`, and:
   `<base_url>/admin/oidc/callback`. The first person to sign in becomes its owner. `setup.sh` writes
   `headplane/config.yaml` on every run, so put the lines into `gen_headscale` in `setup.py`. When the API
   key expires, the sign-in stops: note the date. Upgrade Headscale one minor version at a time.
+
+#### Adding another admin
+
+A second admin account of your own is worth having: if something is wrong with the first, it can repair it.
+The order matters: **second factor first, group last.** An admin without a second factor is refused.
+
+1. **You:** *Admin interface → Directory → Users → New User*, type *Internal User*, with username, name
+   and email. No password and no group yet. Don't change the username later: some apps find the account by it.
+2. **The new person**, in a private window: signs in with the username and the emailed code. In
+   **Settings → MFA Devices → Enroll** they add an authenticator app or a passkey, **and** recovery codes
+   (*Static tokens*).
+3. **You:** *Directory → Groups → admins → Users → Add Existing User*. This opens every admin page, and
+   Authentik's own admin interface too: an admin can change every login, yours included.
+4. **Test:** sign out, sign in again. It asks for the emailed code, then the second factor.
+
+Added to the group too early? Take the person out, do step 2, add them again.
+
+Give the account an address of its own, not the one Authentik sends from (`[smtp] sender`). Otherwise each
+code shows up twice in that mailbox (sent and received), and whoever reads it may also find everybody
+else's codes in its *Sent* folder.
+
+Apps with their own list of users don't know the new admin yet:
+
+- **ZTNET:** the first *Sign in with OAuth* creates an ordinary user. As the first admin, set its role to
+  *Admin* and add it to your organization, if your networks belong to one. If you closed sign-up
+  (`OAUTH_ALLOW_NEW_USERS=false`), create the user by hand with the same email. ZTNET then refuses to link
+  it (*"already belongs to an account that uses a password"*) until the address is verified: sign in with
+  the password once and verify it in the user settings, or, if you know that the address is right:
+
+  ```bash
+  docker compose exec ztnet-postgres psql -U ztnet -d ztnet \
+    -c "update \"User\" set \"emailVerified\" = true where email = 'new-admin@example.com'"
+  ```
+- **Headplane** (0.8 or later, with Authentik): a new person has no rights (with `default_role: member`),
+  and *Change role* stays grey until the account is linked. As the owner, in *Users*: add a Headscale user,
+  then in the new account's menu *Link Headscale user*, then *Change role → Admin*. One Headscale user
+  cannot be linked to two accounts. With the pinned version there is nothing to do: it has only the API key.
 
 #### Open paths and who may enter
 

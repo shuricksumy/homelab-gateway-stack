@@ -10,8 +10,8 @@ its own guide. `main` is the Authentik version.
 
 | | Authentik (`main`) | Authelia (branch `authelia`) |
 | :-- | :-- | :-- |
-| Signing in | a code by email or a passkey; no passwords | username and password, then a second factor |
-| On a public computer | nothing you type can be used again | the password can be recorded; the second factor still protects you |
+| Signing in | a code by email or a passkey; a password only for admins who want one | username and password, then a second factor |
+| On a public computer | codes and passkeys cannot be used again | the password can be recorded; the second factor still protects you |
 | Mail server | required, the codes are sent with it | optional |
 | Memory for the login | about 600 MB, a 4 GB server | under 100 MB, a 2 GB server is enough |
 | Rules | in the profile: `groups`, `open_paths` | one list of rules, edited in the browser |

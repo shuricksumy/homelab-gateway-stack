@@ -58,8 +58,9 @@ password = ""                    # best: an app password made for this server on
 sender   = "Gateway <gateway@example.com>"
 
 # ── People ── created once; afterwards manage them in Authentik. No passwords: an emailed code or a
-# passkey signs them in, members of "admins" also need a second factor. The first admin here also
-# becomes the admin of trapdoor and AdGuard, which have accounts of their own.
+# passkey signs them in, members of "admins" also need a second factor (and may set a password in
+# Authentik later, to use instead of the emailed code). The first admin here also becomes the admin
+# of trapdoor and AdGuard, which have accounts of their own.
 [[users]]
 name         = "you"
 display_name = "You"

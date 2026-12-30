@@ -37,7 +37,7 @@ opens from the inside**.
 |  | |
 | :-- | :-- |
 | 🏠 **No open ports at home** | The home server dials out. CGNAT or a changing home IP does not matter. |
-| 🔐 **One login, no passwords** | Authentik in front of every app, also the ones without a login of their own. A code from your mailbox or a passkey signs you in, admins need a second factor. Nothing you type can be reused, so a public computer is fine. Rules per group: family sees the photos, only admins see the admin pages. |
+| 🔐 **One login, no passwords** | Authentik in front of every app, also the ones without a login of their own. A code from your mailbox or a passkey signs you in, admins need a second factor. Codes and passkeys cannot be reused, so a public computer is fine. Rules per group: family sees the photos, only admins see the admin pages. |
 | 🛡️ **Scanners banned automatically** | CrowdSec reads the logs and blocks probing and brute force on every site at once, plus a community blocklist. |
 | 🔁 **Two tunnels, automatic failover** | Each service over Tailscale first, WireGuard when Tailscale is down, and back. No outage when a tunnel drops. |
 | 📱 **A VPN for your devices** | WireGuard / AmneziaWG / OpenVPN with a web UI: clients, QR codes, traffic, access rules. |

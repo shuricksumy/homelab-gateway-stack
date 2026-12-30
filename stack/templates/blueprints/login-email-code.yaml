@@ -1,8 +1,10 @@
 # Login without a reusable password:
 #   1. username or email
 #   2. one-time code sent to the address on the user's profile
+#      (an admin who has set a password: that password instead, no email code)
 #   3. members of "admins" also need an authenticator code, passkey or recovery code
-# Nothing typed here can be used twice, so it is safe on a public computer.
+# Codes cannot be used twice, so this is safe on a public computer. A password can be recorded
+# there (useless without step 3, but still): with one, use the passkey button instead.
 version: 1
 metadata:
   name: Custom - Login with email code
@@ -42,6 +44,14 @@ entries:
     identifiers: {name: login-email-code-no-address}
     attrs:
       deny_message: This account cannot sign in this way. Contact your administrator.
+
+  # Optional: nobody has a password after the setup. An admin who sets one (Settings) uses it here.
+  - model: authentik_stages_password.passwordstage
+    id: password
+    identifiers: {name: login-email-code-admin-password}
+    attrs:
+      backends: [authentik.core.auth.InbuiltBackend]    # the real password only, no app passwords
+      failed_attempts_before_cancel: 5
 
   - model: authentik_stages_authenticator_email.authenticatoremailstage
     id: email-setup
@@ -89,7 +99,13 @@ entries:
     identifiers: {target: !KeyOf flow, stage: !KeyOf deny-no-email, order: 20}
     attrs: {evaluate_on_plan: false, re_evaluate_policies: true}
   - model: authentik_flows.flowstagebinding
+    id: bind-password
+    identifiers: {target: !KeyOf flow, stage: !KeyOf password, order: 25}
+    attrs: {evaluate_on_plan: false, re_evaluate_policies: true}
+  - model: authentik_flows.flowstagebinding
+    id: bind-email-code
     identifiers: {target: !KeyOf flow, stage: !KeyOf email-code, order: 30}
+    attrs: {evaluate_on_plan: false, re_evaluate_policies: true}
   - model: authentik_flows.flowstagebinding
     id: bind-second-factor
     identifiers: {target: !KeyOf flow, stage: !KeyOf second-factor, order: 40}
@@ -111,7 +127,33 @@ entries:
       expression: |
         user = request.context["flow_plan"].context["pending_user"]
         return user._state.adding or user.is_superuser or ak_is_group_member(user, name="admins")
-  # failure_result true: if a check breaks, the stricter path applies
+  # These two are exact opposites: everyone gets either the password or the email code.
+  # Only group "admins", not every superuser: the password of akadmin must stay behind the VPN.
+  - model: authentik_policies_expression.expressionpolicy
+    id: policy-uses-password
+    identifiers: {name: login-email-code-admin-with-password}
+    attrs:
+      expression: |
+        user = request.context["flow_plan"].context["pending_user"]
+        if user._state.adding:
+            return False
+        return ak_is_group_member(user, name="admins") and user.has_usable_password()
+  - model: authentik_policies_expression.expressionpolicy
+    id: policy-uses-email-code
+    identifiers: {name: login-email-code-everyone-else}
+    attrs:
+      expression: |
+        user = request.context["flow_plan"].context["pending_user"]
+        if user._state.adding:
+            return True
+        return not (ak_is_group_member(user, name="admins") and user.has_usable_password())
+  # failure_result true: if a check breaks, the step is shown, never skipped
+  - model: authentik_policies.policybinding
+    identifiers: {target: !KeyOf bind-password, policy: !KeyOf policy-uses-password, order: 0}
+    attrs: {failure_result: true}
+  - model: authentik_policies.policybinding
+    identifiers: {target: !KeyOf bind-email-code, policy: !KeyOf policy-uses-email-code, order: 0}
+    attrs: {failure_result: true}
   - model: authentik_policies.policybinding
     identifiers: {target: !KeyOf bind-deny, policy: !KeyOf policy-no-email, order: 0}
     attrs: {failure_result: true}

@@ -291,21 +291,27 @@ themselves). **Do not edit generated files by hand** except `services.yml`: chan
 
 ### 🔐 Authentik
 
-The login at `auth.example.com`. **Nobody has a password**, so there is nothing to steal on a public
-computer, to guess, or to reuse:
+The login at `auth.example.com`. **Nobody gets a password**, so there is nothing to steal on a public
+computer, to guess, or to reuse. Only admins can choose to add one for themselves:
 
 | Who | Signs in with |
 | :-- | :-- |
 | everyone | username, then a code sent to their mailbox |
 | members of `admins` | the same **plus** an authenticator app, a passkey or a recovery code |
+| an admin who has set a password | username, then that password instead of the emailed code, **plus** the same second factor |
 | anyone with a passkey | the passkey button: one touch, no code (on a public computer: scan the QR code with the phone, never save a passkey there) |
-| `akadmin` | the only password (`secrets.env`), only from the VPN: the emergency door |
+| `akadmin` | the password in `secrets.env`, only from the VPN: the emergency door |
 
 **Everything is a file.** `stack/templates/blueprints/` holds the login flows, commented line by
 line; `setup.sh` adds the gates, apps and people from the profile. Some choices worth knowing:
 
 - *An admin without a second factor is refused, not enrolled on the spot.* Otherwise a stolen mailbox
   would be enough to become admin. New admins start with a one-time link.
+- *A password is optional, and only for admins.* It saves waiting for the mail, or helps when the mail
+  server is down. Add an authenticator app and recovery codes first, then set it in **Settings → User
+  details**. On a public computer use the passkey instead: a typed password can be recorded there. For
+  everybody else a password changes nothing, they still get the code. The price: whoever types an
+  admin's username sees a password field, and so knows it is an admin.
 - *Adding a passkey asks for a fresh email code.* A passkey is a complete login; without this, a
   session left open on a public computer could be turned into permanent access.
 - *Someone can find out whether a username exists.* Hiding it breaks the first sign-in by email.
@@ -661,6 +667,15 @@ The admin tools' sign-in, in a second run with every part, ZeroTier's web page i
 - ZTNET offers the sign-in even if it starts before Authentik;
 - a deployment made before this existed keeps AdGuard's login page after `setup.sh`;
 - run as root, Traefik can read every generated file, other users cannot read AdGuard's password.
+
+The optional admin password, in a third run with only Authentik:
+
+- an admin with a password gets the password step and no emailed code, then still needs the second
+  factor; a wrong password, an app password and a wrong authenticator code are refused;
+- an admin with a password but no second factor is refused; one without a password, or whose password
+  was removed, gets the emailed code;
+- a family member gets the emailed code, also with a password set;
+- the login page never offers the password of `akadmin`.
 
 On a real server, with newer versions than the pinned ones: Traefik Manager, ZTNET, AdGuard Home and
 Headplane, each signed in to by a person.
